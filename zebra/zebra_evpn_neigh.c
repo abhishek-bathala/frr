@@ -111,6 +111,8 @@ int zebra_evpn_rem_neigh_install(struct zebra_evpn *zevpn,
 	if (n->flags & ZEBRA_NEIGH_ROUTER_FLAG)
 		flags |= DPLANE_NTF_ROUTER;
 	ZEBRA_NEIGH_SET_ACTIVE(n);
+	/* Installing the remote entry ends any probe for this neighbor. */
+	UNSET_FLAG(n->flags, ZEBRA_NEIGH_PROBING);
 
 	dplane_rem_neigh_add(vlan_if, &n->ip, &n->emac, flags, was_static);
 
@@ -898,11 +900,39 @@ void zebra_evpn_process_neigh_on_local_mac_change(struct zebra_evpn *zevpn,
 
 	/* Walk all neighbors and mark any inactive local neighbors as
 	 * active and/or update sequence number upon a move, and inform BGP.
-	 * The action for remote neighbors is TBD.
+	 *
+	 * A remote neighbor on a MAC that has just become local most likely
+	 * moved here with its MAC (RFC 9721 section 6.8). Its kernel entry is
+	 * zebra's NOARP copy, which the kernel never updates from ARP, so the
+	 * host's own ARP is ignored and the IP would not be relearned.
+	 * Replace the entry with an unconfirmed (PROBE) one for the same MAC:
+	 * the kernel probes the host, and when it answers, the kernel reports
+	 * a learnt neighbor and zebra moves it from remote to local
+	 * (zebra_evpn_local_neigh_update). If the probe fails, the kernel
+	 * reports the entry as failed and zebra re-installs the remote entry
+	 * (zebra_evpn_neigh_del_ip).
 	 * NOTE: We can't simply uninstall remote neighbors as the kernel may
-	 * accidentally end up deleting a just-learnt local neighbor.
+	 * accidentally end up deleting a just-learnt local neighbor; the
+	 * probe entry is replaced in place, and is left alone if the remote
+	 * route is withdrawn while probing
+	 * (zebra_evpn_neigh_remote_uninstall).
 	 */
 	for (ALL_LIST_ELEMENTS_RO(zmac->neigh_list, node, n)) {
+		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
+			struct interface *vlan_if;
+
+			if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_PROBING))
+				continue;
+			vlan_if = zevpn_map_to_svi(zevpn, true);
+			if (!vlan_if)
+				continue;
+			if (IS_ZEBRA_DEBUG_VXLAN)
+				zlog_debug("Probing remote neighbor %pIA MAC %pEA on now-local MAC, VNI %u",
+					   &n->ip, &n->emac, zevpn->vni);
+			SET_FLAG(n->flags, ZEBRA_NEIGH_PROBING);
+			dplane_neigh_probe(vlan_if, &n->ip, &n->emac);
+			continue;
+		}
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
 			if (IS_ZEBRA_NEIGH_INACTIVE(n) || seq_change
 			    || es_change) {
@@ -2234,7 +2264,16 @@ void zebra_evpn_neigh_remote_uninstall(struct zebra_evpn *zevpn,
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
 			zebra_evpn_sync_neigh_del(n);
 		} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
-			zebra_evpn_neigh_uninstall(zevpn, n);
+			/* A probing neighbor's kernel entry is the probe, not
+			 * zebra's remote copy: leave it so the kernel can still
+			 * learn the host locally.
+			 */
+			if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_PROBING)) {
+				if (IS_ZEBRA_DEBUG_VXLAN)
+					zlog_debug("%s: IP %pIA is being probed, keeping its kernel entry",
+						   __func__, ipaddr);
+			} else
+				zebra_evpn_neigh_uninstall(zevpn, n);
 			zebra_evpn_neigh_del(zevpn, n);
 			zebra_evpn_deref_ip2mac(zevpn, mac);
 		}

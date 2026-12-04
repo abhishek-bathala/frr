@@ -1110,6 +1110,9 @@ enum zebra_dplane_result dplane_local_neigh_add(const struct interface *ifp,
 					  bool set_inactive);
 enum zebra_dplane_result dplane_rem_neigh_delete(const struct interface *ifp,
 					     const struct ipaddr *ip);
+enum zebra_dplane_result dplane_neigh_probe(const struct interface *ifp,
+					    const struct ipaddr *ip,
+					    const struct ethaddr *mac);
 
 /*
  * Enqueue evpn VTEP updates for the dataplane.

@@ -4443,10 +4443,29 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 			   zevpn->vni);
 
 	/* Is this about a local neighbor or a remote one? */
-	if (!is_own)
+	if (!is_own) {
+		struct zebra_neigh *n = zebra_evpn_neigh_lookup(zevpn, ip);
+
+		/* A remote neighbor being probed (its MAC became local):
+		 * the PROBE entry is the one zebra installed, so wait until
+		 * the host has answered before treating it as local.
+		 */
+		if (n && CHECK_FLAG(n->flags, ZEBRA_NEIGH_PROBING)) {
+			if (state & NUD_PROBE) {
+				if (IS_ZEBRA_DEBUG_VXLAN)
+					zlog_debug("Neighbor %pIA still being probed, VNI %u",
+						   ip, zevpn->vni);
+				return 0;
+			}
+			UNSET_FLAG(n->flags, ZEBRA_NEIGH_PROBING);
+			if (IS_ZEBRA_DEBUG_VXLAN)
+				zlog_debug("Neighbor %pIA answered probe (state 0x%x), VNI %u",
+					   ip, state, zevpn->vni);
+		}
 		return zebra_evpn_local_neigh_update(zevpn, ifp, ip, macaddr,
 						     is_router, local_inactive,
 						     dp_static);
+	}
 
 	return zebra_evpn_remote_neigh_update(zevpn, ifp, ip, macaddr, state, is_router);
 }

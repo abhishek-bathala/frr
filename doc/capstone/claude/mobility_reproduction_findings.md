@@ -74,12 +74,47 @@ link](#robot-silent-on-its-old-link-during-the-overlap-move_outage_mbb_old_txoff
 and [with the command order
 fixed](#robot-silent-on-its-old-link-with-the-command-order-fixed).
 
+**Controller-driven fleet on the original topology (two runs):** all 8
+hosts of `test_evpn_capstone.py` are robots that move make-before-break
+only when the controller tells them to. The controller only sends to robots
+whose position it knows. With nothing moving, 0 of ~800 instructions were
+missed. After a move, the robot's IP was often not relearned, so leaf5 fell
+back to the `/24`, whose hash sends each robot's traffic to one fixed leaf.
+Delivery then depended on that leaf: within ms if it was the new leaf,
+briefly if it was the old leaf, and only after 18.8–47.0 s otherwise. See
+[Fleet mobility](#fleet-mobility-test_evpn_capstone_fleet_mobilitypy) and
+[fleet_mobility_results.md](fleet_mobility_results.md).
+
+**Fleet at 40 and 100 robots, with the zebra fix:** the same 4 robot leaves
+and controller, every robot moving every 10 s (up to 10 moves/s and 1,000
+instructions/s). On the final test harness, 0 instructions were lost at 8,
+40 and 100 robots (100 twice). Every move was probed and relearned, and
+leaf5's `/32` was never withdrawn. The few late ones (1, 3, 21, 6) all
+waited in the controller program, never in the network. The first attempts
+looked much worse because of the test (a two-thread Python controller, the
+VM's desktop taking CPU), which was fixed. They showed one fabric margin:
+during every move leaf5 briefly splits the robot's `/32` over the old and
+new leaf. On a saturated machine that window outlasted the 0.5 s overlap in
+334 of 800 moves, and 48 of 66 lost instructions fell in it. See [Fleet
+mobility](#fleet-mobility-test_evpn_capstone_fleet_mobilitypy).
+
 **Other teams' branches:** guna found the same `NOARP` mechanism on its own.
 Three branches carry a zebra patch that stops installing remote host IPs in
 the kernel. In lostone's one before/after pair it didn't reduce the misses
 (6 of 96 both times), because zebra's delete on the withdraw then removed the
 new leaf's own entry. See [Evidence from other teams'
 branches](#evidence-from-other-teams-branches).
+
+**ARP flooding (separate test, one run):** with ARP suppression off, as in
+the original fabric, every ARP request a robot sent was copied to all 3
+remote robot leaves and delivered to all 7 other robots, whatever it asked
+for. A request for the anycast gateway got 4 replies, one from each leaf's
+SVI. See [ARP flooding](#arp-flooding-test_evpn_capstone_arp_floodingpy).
+At 10 robot leaves and 50 robots (one run), it got worse in exactly the
+same pattern: 9 copies, 49 deliveries and 10 gateway replies per request.
+That is robot leaves − 1, robots − 1 and robot leaves. See [ARP flooding at
+10 robot leaves and 50
+robots](#arp-flooding-at-10-robot-leaves-and-50-robots).
 
 **Move style of the data:** all runs except `stress_mbb` are
 break-before-make (see [Move style of the data so
@@ -1045,6 +1080,234 @@ the stress-run evidence above.
   flip-flop. This points to the robot's old-link replies as the cause of our
   flip-flop (inference; not captured).
 
+## Fleet mobility (`test_evpn_capstone_fleet_mobility.py`)
+
+Two runs, in `~/packet_captures/mbb/`: `fleet_8x8_no_minstay` (run A) and
+`fleet_8x8_minstay_10s` (run B, with a 10 s minimum stay at each leaf; the
+cleaner one). Each has `fleet_results.json` with every setting. Settings: the
+original fabric; 8 robots (host11–host42), each wired to leaf1–leaf4 with a
+`tc` radio and all access ports up; 8 make-before-break moves per robot every
+10 s, staggered; 0.5 s overlap; DAD off. The controller sends a HOLD every
+100 ms and a MOVE when due, only to robots whose position it knows; robots
+move only on a MOVE. Missed = no ACK within 100 ms. Full explanation,
+traces and analogy: [fleet_mobility_results.md](fleet_mobility_results.md).
+
+| | Run A | Run B |
+|---|---|---|
+| Baseline HOLDs missed | 0 / 803 | 0 / 807 |
+| Moves measured | 50 | 57 |
+| No zebra copy on the new leaf: first instruction after POSITION delivered within ms | 12 / 12 | 11 / 11 |
+| Copy, hashed leaf = new leaf: delivered within ms | 10 / 10 | 14 / 14 |
+| Copy, hashed leaf = old leaf: delivered within ms (until the old leaf's own entry failed) | 4 / 4 | 15 / 15 |
+| Copy, hashed leaf = another leaf: delivered | 17 after 18.7–47.0 s, 7 not before the run ended | 17 / 17 after 18.8–43.9 s |
+| Robots that finished all 8 moves | 3 / 8 | 7 / 8 |
+
+- "Hashed leaf": with no `/32` for a robot, leaf5 uses `45.0.0.0/24`, whose
+  four next hops are chosen by an L3 hash (`fib_multipath_hash_policy` 0),
+  so each robot's instructions always go to the same leaf. Identified from
+  the counters; the same per robot in both runs.
+- Only the robot's own leaf could resolve it: other leaves' ARP entries for
+  the robot ended `FAILED` every ~3 s. The robot replies to the anycast
+  gateway MAC, which its own leaf takes as addressed to itself. Confirmed
+  by packet capture (run C2, `fleet_8x8_minstay_10s_arpcap`): in host12's
+  28.2 s outage leaf4 asked 28 times, host12 answered 31 times, and every
+  answer ended at leaf2's `br1000`; none reached leaf4.
+- A robot that the old leaf reached at first and then lost (host11 in both
+  runs) was never reached again: its position was already confirmed, so it
+  sent nothing and was never relearned. Robots that kept repeating POSITION
+  recovered after 18.8–47.0 s, consistent with their own gateway entry
+  expiring (`arp(7)`: 15–45 s plus a 5 s probe delay). Confirmed for host12
+  in run C2: its unicast ARP re-check to the gateway at +28.79 s is what
+  made leaf2 learn it.
+- No MAC flip-flop in either run.
+- **With the zebra fix (step 49, run D,
+  `fleet_8x8_minstay_10s_probefix`): 0 of 7,576 instructions missed**,
+  against 7,656–8,397 missed after moves started in three stock runs with
+  the same settings. All 64 moves were done with no MOVE resends. The new
+  leaf learned the IP 17–78 ms after radio-on on every move, and leaf5's
+  `/32` was never withdrawn. Repeated in runs D2 and D3 with the same
+  result (0 missed in each), and a new end-of-run audit found nothing left
+  wrong (step 50). Probe-failure tests: with the fix, an IP the robot no
+  longer owns, or a robot that won't answer ARP, is never advertised;
+  the only difference from stock is a leftover `FAILED` kernel entry on
+  the new leaf. Regression checks on FRR's own EVPN topotests are in step
+  49.
+- **Not caused by the test** (step 47): the blocked relearn is the zebra
+  "TBD" gap, still in upstream master (`zebra/zebra_evpn_neigh.c:923` at
+  `dc3accf1ae`) and reported upstream as open issue #14156. The dropped
+  anycast reply is reported upstream as open issue #22078 (fix proposed
+  in open PR #22030). Our topology also puts the anycast IP and MAC directly
+  on br1000, unlike FRR's anycast-gateway docs
+  (`doc/user/evpn.rst:1043-1083`). The test does make one case worse: its
+  robot sends nothing unless spoken to, so a robot can stay unreachable
+  indefinitely (host11).
+- **40 and 100 robots, with the fix (step 51,
+  `~/packet_captures/mbb/fleet_scale/`).** Same leaves and controller,
+  `FLEET_ROBOTS` 40 and 100, every robot moving every 10 s. Final test
+  harness:
+
+  | | 8 | 40 | 100 | 100 (repeat) |
+  |---|---|---|---|---|
+  | Instructions / lost / late | 7,579 / 0 / 1 | 38,255 / 0 / 3 | 95,712 / 0 / 21 | 95,842 / 0 / 6 |
+  | Moves / resends / `/32` withdrawn | 64 / 0 / 0 | 320 / 0 / 0 | 800 / 0 / 0 | 800 / 0 / 0 |
+  | IP learned, median / max (ms) | 19 / 33 | 21 / 54 | 23 / 110 | 23 / 192 |
+  | `/32` on the new leaf, median / max (ms) | 291 / 321 | 292 / 371 | 290 / 496 | 289 / 539 |
+
+  - Every late instruction waited in the controller's socket (96–201 ms),
+    measured with kernel receive timestamps. The network legs stayed under
+    19 ms.
+  - A per-hop packet trace (`FLEET_TRACE=on`) saw every instruction and
+    each one entered exactly one leaf. The end-of-run audit found 0
+    problems at every scale.
+  - The first attempts at 40 and 100 robots missed 1,434–22,398
+    instructions. The cause was the test, which was fixed: the controller's
+    two Python threads competing for the interpreter lock, the VM's desktop
+    (VS Code, GNOME Shell) taking CPU, and Python garbage-collector pauses.
+- **leaf5 splits a moving robot over two leaves.** While both the old and
+  the new leaf's MAC+IP routes are in leaf5's table, the `/32` is a
+  nexthop group of both. The MAC-mobility sequence number decides only in
+  the EVPN table (`bgpd/bgp_route.c:1096-1097`); each path is imported into
+  the VRF on its own (`bgpd/bgp_evpn.c:4862-4867`). Upstream master has
+  the same code. It happens on every move at every scale; on a fast machine
+  it ends at least 49 ms before the old radio goes off. On a saturated
+  machine (first 100-robot run: 92% busy, `/32` on the new leaf at a
+  median 1,063 ms instead of 290 ms) it
+  outlasted the old radio in 334 of 800 moves. 48 of that run's 66 lost
+  instructions were sent in that window. That run had no packet trace, so
+  where they were dropped isn't known.
+- **Silent robots age out on this VM's kernel.** The kernel's periodic
+  neighbor cleanup runs once the table holds 128 entries, counting zebra's
+  `extern_learn` copies. It then deletes an ordinary entry unused for 60 s
+  (`net/core/neighbour.c`, upstream). Here one table serves every
+  namespace (243 entries at 40 robots, up to 555 at 100). So after a
+  100-robot run, robots silent for about 50 s lost their IP everywhere (24
+  of 100 in one run). Robots that keep talking aren't affected.
+
+## ARP flooding (`test_evpn_capstone_arp_flooding.py`)
+
+One run, saved in `~/packet_captures/arp_flooding/baseline/`
+(`arp_flooding_results.json`). The fabric is the original one from
+`test_evpn_capstone.py`, unchanged, with no moves. The 8 VNI 1000 hosts
+stand in for robots. ARP frames are counted with `tc` flower counters on
+every leaf's VXLAN device (into and out of the fabric) and host ports (from
+and to each host). Scripted scenarios send an exact number of frames with
+`arp_flood_tool.py`.
+
+**Fabric facts:** each robot leaf's flood list for VNI 1000 holds the other
+3 robot leaves, and `numRemoteVteps` is 3. `neigh_suppress` is off and
+`learning` is on for every VXLAN bridge port. FRR's docs say learning should
+be off on VXLAN ports in EVPN (`doc/user/evpn.rst:572-575`).
+
+| Scenario | Requests sent | Copies per request | Host deliveries per request | Unneeded deliveries per request | Other |
+|---|---|---|---|---|---|
+| Idle, 10 s | 0 | – | – | – | 1 ARP, local to leaf5 |
+| Host to host (each robot asks for each other robot) | 56 | 3.0 | 7.0 | 6.0 | 56 replies, unicast |
+| Gateway (each robot asks for 45.0.0.1) | 8 | 3.0 | 7.0 | 7.0 | **4.0 replies per request**, 3 of them over the fabric |
+| Gratuitous (one per robot, as after a move) | 8 | 3.0 | 7.0 | n/a | |
+| Unknown target 45.0.0.200 | 8 | 3.0 | 7.0 | 7.0 | no replies |
+| Kernel, one failed resolution (host11) | 3 | 3.0 | 7.0 | 7.0 | `mcast_solicit` 3 |
+| Rate, 8 robots × 10/s for ~10 s | 784 | 3.0 | 7.0 | 6.0 | ~312 frames/s into leaves, ~566 requests/s to robots while sending (~9.7 s by the pacing). The test's own 233 and 422 divide by the 13 s window, which includes start-up and settle time |
+
+- **Every request was flooded the same way:** to every remote leaf in the
+  VNI and to every robot on it, whatever the target. Copies per request
+  equal the flood-list size (3), and host deliveries equal the number of
+  other robots (7).
+- **Anycast gateway replies multiply:** each leaf's SVI owns 45.0.0.1 and
+  answers the flooded request, so a robot gets one reply per robot leaf
+  (4). Each leaf sent 6 gateway replies into the fabric, for the 6 robots
+  on other leaves.
+- **Copying happens after the leaf's egress counter:** leaves counted 56
+  requests going out to the fabric and 168 arriving, so each frame is
+  counted once on the way out and copied inside the VXLAN device.
+- **Requests for a robot on the same leaf were flooded too:** all 56
+  requests entered the fabric, including the 8 whose target was on the
+  sender's own leaf.
+- **Replies weren't copied:** 48 replies left and 48 arrived, exactly the
+  replies to robots on other leaves. Only broadcasts are multiplied.
+- **Each robot receives its peers' ARP load:** in the rate run each robot
+  sent 98 requests and received 686 (98 × 7).
+- **Isolation holds:** 0 ARP frames reached leaf5 (VNI 2000).
+- **Underlay estimate:** the rate run carried about 278 kB of VXLAN ARP
+  traffic. This is computed from the measured inner frames plus 50 bytes
+  of IPv4 VXLAN encapsulation per copy, not captured.
+- *Projection, not measured:* if this pattern holds, each flooded request
+  costs (leaves in the VNI − 1) copies and (robot ports in the VNI − 1)
+  deliveries. Only one leaf count and robot count were tested. (Since
+  tested at a second size, where it held exactly; see the next section.)
+- **Repeat:** a rerun after the code moved to `arp_flood_meter.py`
+  (`~/packet_captures/arp_flooding/rerun_shared_meter/`, 15/15 passed)
+  matched every number above. Idle was 0 ARPs instead of 1. Measured over
+  the sending time, the rate run was 309 frames/s into leaves and 561
+  requests/s to robots.
+
+### ARP flooding at 10 robot leaves and 50 robots
+
+One run, `test_evpn_capstone_arp_flooding_scaled.py`, saved in
+`~/packet_captures/arp_flooding/scaled_10x5/` (results JSON, pytest log and
+the generated router configs). 16/16 passed.
+- **Fabric:** 2 spines and 10 robot leaves with 5 robots each (robot01–robot50
+  in 45.0.0.0/24), plus leaf11 for the controller (VNI 2000).
+- **Same as the original:** the dataplane is built with the original setup
+  function. Every `frr.conf` is generated from the original leaf1, leaf5
+  and spine1 files, changing only the per-router values (hostname,
+  loopback, ASN, RD, router-id, and the spines' neighbor list). The test
+  first checks that this derivation reproduces leaf2–4, leaf5 and spine2
+  exactly.
+- **Same code and scenarios as the 4-leaf test** (`arp_flood_meter.py`).
+  Each robot sent about 10 requests/s in the rate run (98 frames over
+  ~10 s), the same per-robot rate as before.
+
+**Fabric facts:** every robot leaf's flood list holds the other 9 robot
+leaves (`numRemoteVteps` 9). leaf11's is empty. `neigh_suppress` is off and
+`learning` is on, as before.
+
+| Measurement | 4 robot leaves, 8 robots | 10 robot leaves, 50 robots | Predicted by "every ARP goes everywhere" | Verdict |
+|---|---|---|---|---|
+| Copies of each request across the fabric | 3.0 | **9.0** | leaves − 1 = 9 | Worse, grows with leaves |
+| Robots receiving each request | 7.0 | **49.0** | robots − 1 = 49 | Worse, grows with robots |
+| Unneeded deliveries per robot-to-robot request | 6.0 | **48.0** | robots − 2 = 48 | Worse |
+| Gateway replies per gateway request | 4.0 | **10.0** | leaves = 10 | Worse, grows with leaves |
+| Requests from one failed kernel lookup | 3 | 3 | – | Same (Linux `mcast_solicit` 3) |
+| Frames reaching the controller leaf | 0 | 0 | 0 | Same, isolation holds |
+| Rate run: requests/s reaching the busiest robot | 70 | **472** | (robots − 1) × 10 = 490 | Worse, grows with robots |
+| Rate run: frames/s into robot leaves from the fabric | 309 | **4,567** | – | ×14.8 |
+| Rate run: requests/s delivered to all robots | 561 | **23,618** | – | ×42 |
+| Rate run: busiest leaf, frames/s from the fabric | 77 | **465** | – | ×6 |
+| Rate run: underlay bytes (estimate) | 278 kB | **4.27 MB** | – | ×15 |
+| Robot-to-robot: total deliveries for one request from every robot to every other | 392 | **120,050** | robots × (robots − 1) × (robots − 1) | ×306 |
+
+- **It gets worse, and the pattern is unchanged.** Every per-request
+  number matched the prediction from the 4-leaf run exactly, in every
+  scenario. The cost of one ARP grows linearly: copies with the number of
+  robot leaves, deliveries with the number of robots.
+- **Total load grows faster than the fabric.** With the same per-robot
+  ARP rate, there are 6.25× more robots, so 6.25× more requests. Each one
+  also reaches 7× more robots. So requests reaching robots went up ×42
+  (561 → 23,618 /s), about robots × (robots − 1).
+- **Per robot, what it receives grows with the number of other robots.**
+  The busiest robot went from 70 to 472 requests/s while sending only 10/s
+  itself. 472 is a little under (robots − 1) × 10 = 490; the measured
+  sending time (10.2 s) includes process start-up.
+- **The anycast gateway cost grows with leaves:** 10 replies for one
+  question, 9 of them over the fabric.
+- **Not explained: robots answered fewer requests than they received.**
+  - Robot to robot, robots replied to 946 of 2,450 requests for their own
+    IP (39%), 18–20 of 49 each.
+  - In the rate run they replied to 2,523 of 4,900 (51%), between 2 and 98
+    each.
+  - At 4 leaves every request was answered, in both runs.
+  - The leaves' egress counters show every request was delivered to the
+    robot's port, so the loss is between that port and the robot's reply.
+  - The host's `/proc/net/softnet_stat` shows 0 drops on all 8 CPUs after
+    the run (the per-CPU backlog limit, `netdev_max_backlog`, is 1000). So
+    it isn't backlog drops.
+  - The cause wasn't found. Finding it needs a rerun with robot-side
+    counters. The flooding metrics above are counted on the leaves, so
+    this doesn't change them. Reply counts and reply bytes in this run are
+    lower than full answering would give.
+- *Two sizes only:* the formulas fit both exactly, but no third size was
+  run.
+
 ## Caveats
 
 - **Seen with FRR on a Linux dataplane.** The failure depends on how the
@@ -1101,6 +1364,23 @@ the stress-run evidence above.
 ## Reproducing
 
 From `~/frr/tests/topotests/bgp_evpn_capstone` inside the frr-dev container:
+
+ARP flooding test (results in
+`/tmp/topotests/bgp_evpn_capstone.test_evpn_capstone_arp_flooding/arp_flooding_results.json`):
+
+```bash
+sudo -E python3 -m pytest -s -v test_evpn_capstone_arp_flooding.py
+```
+
+Scaled ARP flooding test, 10 robot leaves × 5 robots by default (results
+in
+`/tmp/topotests/bgp_evpn_capstone.test_evpn_capstone_arp_flooding_scaled/arp_flooding_scaled_results.json`):
+
+```bash
+sudo -E ARP_SCALE_ROBOT_LEAVES=10 ARP_SCALE_ROBOTS_PER_LEAF=5 python3 -m pytest -s -v test_evpn_capstone_arp_flooding_scaled.py
+```
+
+Mobility stress test:
 
 ```bash
 sudo -E NUM_ROBOTS=8 MV_COUNT=6 MV_INT=10 MV_MODE=bbm VIS=on ROUTE_SAMPLER=on python3 -m pytest -s test_evpn_capstone_mobility_stress.py

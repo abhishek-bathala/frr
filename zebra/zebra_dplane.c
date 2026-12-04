@@ -6010,6 +6010,21 @@ enum zebra_dplane_result dplane_local_neigh_add(const struct interface *ifp,
 }
 
 /*
+ * Enqueue a neighbor probe for the dataplane: install the entry in PROBE
+ * state with the expected MAC and without the ext-learned flag, so the
+ * kernel owns its NUD state, sends a probe to the host and reports the
+ * result. Used when a remote neighbor's MAC becomes local.
+ */
+enum zebra_dplane_result dplane_neigh_probe(const struct interface *ifp,
+					    const struct ipaddr *ip,
+					    const struct ethaddr *mac)
+{
+	return neigh_update_internal(DPLANE_OP_NEIGH_INSTALL, ifp,
+				     (const void *)mac, AF_ETHERNET, ip, 0, 0,
+				     DPLANE_NUD_PROBE, 0, 0);
+}
+
+/*
  * Enqueue evpn neighbor delete for the dataplane.
  */
 enum zebra_dplane_result dplane_rem_neigh_delete(const struct interface *ifp,

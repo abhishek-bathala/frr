@@ -82,6 +82,11 @@ struct zebra_neigh {
  * is local connected
  */
 #define ZEBRA_NEIGH_LOCAL_INACTIVE 0x200
+/* Remote neighbor whose MAC has become local: its kernel entry was replaced
+ * with an unconfirmed (NUD_PROBE) one so the kernel probes the host; it
+ * becomes local only once the host answers.
+ */
+#define ZEBRA_NEIGH_PROBING 0x400
 #define ZEBRA_NEIGH_ALL_LOCAL_FLAGS                                            \
 	(ZEBRA_NEIGH_LOCAL | ZEBRA_NEIGH_LOCAL_INACTIVE)
 #define ZEBRA_NEIGH_ALL_PEER_FLAGS                                             \
