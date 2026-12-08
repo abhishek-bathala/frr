@@ -642,8 +642,8 @@ def _move_robot(tgen, old_leaf, new_leaf):
     _announce("MOVE: {} learned robot MAC locally".format(new_leaf))
 
     tgen.net[old_leaf].cmd_raises("ip link set eth-{} nomaster".format(name))
-    tgen.net[old_leaf].cmd_raises("ip link set eth-{} down".format(name))
-    robot.cmd_raises("ip link set eth-{} down".format(old_leaf))
+    #tgen.net[old_leaf].cmd_raises("ip link set eth-{} down".format(name))
+    #robot.cmd_raises("ip link set eth-{} down".format(old_leaf))
     _announce("MOVE: {} access port down; robot iface eth-{} flushed/down".format(old_leaf, old_leaf))
     _viz_post({"action": "DEL_LINK", "source": old_leaf, "target": name})
 

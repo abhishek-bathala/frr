@@ -1,0 +1,61 @@
+Counts for 200 moves (10 robot(s))
+
+Table changes per move, by leaf
+  leaf    route  neigh    mac  vtep_nh  nexthop   r+n+m    all  worst r+n+m
+  leaf1    1.00   0.72   1.00     0.20     0.00    2.73   2.92            4
+  leaf2    1.00   0.72   1.00     0.10     0.00    2.73   2.82            4
+  leaf3    1.50   1.45   1.00     0.29     0.01    3.95   4.25            5
+  leaf4    1.50   1.45   1.00     0.29     0.01    3.95   4.25            5
+  leaf5    1.50   1.45   1.00     0.29     0.01    3.95   4.25            5
+
+Busiest leaf at 2,500 fabric moves/s, against the 25,000/s per-router routing-table limit
+(the limit is stated for the routing table; the other tables aren't usually
+ measured in industry, but they're still router work worth reducing)
+  routing table (limited)  leaf3    1.50/move    3,750/s    15%  limit at 16,667 moves/s; worst move 2 (5,000/s, 20%)
+  route + neighbor + MAC   leaf3    3.95/move    9,875/s  (not in the stated limit)
+  all tables counted       leaf3    4.25/move   10,612/s  (not in the stated limit)
+
+Moves (counts; judged before each robot's next move)
+  total: 200 moves, 11 lost traffic, 0 never recovered, 0 started without leaf5's /32,
+         0 didn't move, 0 flagged duplicate, 0 with extra sequence bumps
+         0 move commands that never got through (controller-initiated test only)
+  robot     moves  lost  never_rec  no_/32  didnt_move  dup  extra_seq
+  robot1       20     1          0       0           0    0          0
+  robot2       20     1          0       0           0    0          0
+  robot3       20     1          0       0           0    0          0
+  robot4       20     1          0       0           0    0          0
+  robot5       20     1          0       0           0    0          0
+  robot6       20     1          0       0           0    0          0
+  robot7       20     1          0       0           0    0          0
+  robot8       20     3          0       0           0    0          0
+  robot9       20     0          0       0           0    0          0
+  robot10      20     1          0       0           0    0          0
+
+BGP UPDATE messages per move (one message can carry several routes)
+  router   sent   received
+  spine1   15.00    15.00
+  spine2   15.00    15.00
+  leaf1     6.00     6.00
+  leaf2     6.00     6.00
+  leaf3     6.00     6.00
+  leaf4     6.00     6.00
+  leaf5     6.00     6.00
+
+ARP packets per move (depends on the test's re-ARP count)
+  leaf    from robots  to robots  into fabric (VXLAN copies)
+  leaf1          0.64      12.13         2.13
+  leaf2          0.67      12.16         2.17
+  leaf3          0.00       0.00         1.00
+  leaf4          0.00       0.00         1.00
+  leaf5          0.00       0.00         1.30
+
+Leaves' own ARP requests for a robot, whole run (sent from the anycast gateway MAC into VXLAN)
+  leaf1  robot1=0  robot2=0  robot3=0  robot4=0  robot5=0  robot6=0  robot7=0  robot8=0  robot9=0  robot10=0
+  leaf2  robot1=0  robot2=0  robot3=0  robot4=0  robot5=0  robot6=0  robot7=0  robot8=0  robot9=0  robot10=0
+  leaf3  robot1=0  robot2=0  robot3=0  robot4=0  robot5=0  robot6=0  robot7=0  robot8=0  robot9=0  robot10=0
+  leaf4  robot1=0  robot2=0  robot3=0  robot4=0  robot5=0  robot6=0  robot7=0  robot8=0  robot9=0  robot10=0
+  leaf5  robot1=0  robot2=0  robot3=0  robot4=0  robot5=0  robot6=0  robot7=0  robot8=0  robot9=0  robot10=0
+  Robot ARP replies to the gateway MAC, at each leaf's robot ports: {'leaf1': 0, 'leaf2': 0, 'leaf3': 0, 'leaf4': 0, 'leaf5': 0}
+  Those replies arriving at a leaf over VXLAN: {'leaf1': 0, 'leaf2': 0, 'leaf3': 0, 'leaf4': 0, 'leaf5': 0}
+
+Background with no moves, whole baseline (not per move): 0 BGP UPDATEs received, 0 ARP packets from robots

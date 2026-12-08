@@ -1,0 +1,89 @@
+Move 53: robot80 leaf2 -> leaf1
+Radio switched at 16:52:12.266147 (1796748732.266147); times below are relative to it.
+Instruction budget 100 ms, one instruction every 100 ms.
+
+== Update chain
+     +11.7 ms  robot80    radio on at the new link (robot finished switching)
+     +12.1 ms  leaf1      learned the robot MAC on its access port
+     +13.3 ms  leaf1      learned the robot IP from ARP (local neighbor)
+     +14.6 ms  robot80    sent ARP for its gateway (announces itself)
+    +111.7 ms  leaf3      points the robot MAC at leaf1
+    +112.7 ms  leaf5      points the robot MAC at leaf1
+    +113.3 ms  leaf2      points the robot MAC at leaf1
+    +115.9 ms  leaf2      replaced its local IP neighbor with zebra's remote copy
+    +116.6 ms  leaf4      points the robot MAC at leaf1
+    +274.1 ms  leaf5      routes the robot /32 to leaf1
+    +522.4 ms  robot80    radio off at the old link (end of the make-before-break overlap)
+
+== Result
+  outage 0.0 ms (0.0 ms of it after the robot was back on air), 0 of 109 instructions missed, 0 of 1087 probes failed
+  leaf5 routed the robot's /32 to leaf2 when the move started.
+  The VM paused during this window (132 ms at +7001 ms): probes lost here may be the pause's, so counts.txt counts this move's lost probes apart.
+
+== Instructions (every 10th probe)
+      -6.3 ms  #68890  delivered, rtt -0.0 ms
+     +93.1 ms  #68900  delivered, rtt -0.0 ms
+    +193.4 ms  #68910  delivered, rtt -0.0 ms
+    +293.7 ms  #68920  delivered, rtt -0.0 ms
+    +393.4 ms  #68930  delivered, rtt -0.0 ms
+    +493.7 ms  #68940  delivered, rtt -0.0 ms
+    +593.2 ms  #68950  delivered, rtt -0.0 ms
+    +694.4 ms  #68960  delivered, rtt -0.0 ms
+    +793.1 ms  #68970  delivered, rtt -0.0 ms
+    +893.8 ms  #68980  delivered, rtt -0.0 ms
+    +993.6 ms  #68990  delivered, rtt -0.0 ms
+   +1093.2 ms  #69000  delivered, rtt -0.0 ms
+   +1194.7 ms  #69010  delivered, rtt -0.0 ms
+   +1294.5 ms  #69020  delivered, rtt -0.0 ms
+   +1394.0 ms  #69030  delivered, rtt -0.0 ms
+   +1493.8 ms  #69040  delivered, rtt -0.0 ms
+   +1593.9 ms  #69050  delivered, rtt -0.0 ms
+   +1694.4 ms  #69060  delivered, rtt -0.0 ms
+   +1794.9 ms  #69070  delivered, rtt -0.4 ms
+   +1894.1 ms  #69080  delivered, rtt -0.0 ms
+   +1993.8 ms  #69090  delivered, rtt -0.0 ms
+   +2094.0 ms  #69100  delivered, rtt -0.0 ms
+   +2194.6 ms  #69110  delivered, rtt -0.0 ms
+   +2293.5 ms  #69120  delivered, rtt -0.0 ms
+   +2394.9 ms  #69130  delivered, rtt -0.0 ms
+   +2494.9 ms  #69140  delivered, rtt -0.0 ms
+   +2593.7 ms  #69150  delivered, rtt -0.0 ms
+   +2693.4 ms  #69160  delivered, rtt -0.0 ms
+   +2793.6 ms  #69170  delivered, rtt -0.0 ms
+   +2893.6 ms  #69180  delivered, rtt -0.0 ms
+   +2993.8 ms  #69190  delivered, rtt -0.0 ms
+
+== Kernel events about the robot (ip/bridge monitor)
+     +12.1 ms  leaf1  MAC on robot port (local)    | 00:00:00:00:01:4f dev eth-robot80 master br1000 
+     +14.4 ms  leaf2  IP neighbor LOCAL (learned b | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f STALE
+     +14.5 ms  leaf4  IP neighbor LOCAL (learned b | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f STALE
+     +13.3 ms  leaf1  IP neighbor LOCAL (learned b | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f STALE
+     +13.5 ms  leaf3  IP neighbor LOCAL (learned b | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f STALE
+     +14.0 ms  leaf5  IP neighbor LOCAL (learned b | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f STALE
+    +111.8 ms  leaf3  IP neighbor remote (installe | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f extern_learn  NOARP proto zebra 
+    +111.7 ms  leaf3  MAC via VTEP 10.0.0.1 (leaf1 | 00:00:00:00:01:4f dev vni1000 dst 10.0.0.1 self extern_learn 
+    +112.7 ms  leaf5  MAC via VTEP 10.0.0.1 (leaf1 | 00:00:00:00:01:4f dev vni1000 dst 10.0.0.1 self extern_learn 
+    +113.3 ms  leaf2  MAC on VXLAN port (installed | 00:00:00:00:01:4f dev vni1000 extern_learn master br1000 
+    +113.2 ms  leaf5  IP neighbor remote (installe | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f extern_learn  NOARP proto zebra 
+    +115.9 ms  leaf2  IP neighbor remote (installe | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f extern_learn  NOARP proto zebra 
+    +116.6 ms  leaf4  MAC via VTEP 10.0.0.1 (leaf1 | 00:00:00:00:01:4f dev vni1000 dst 10.0.0.1 self extern_learn 
+    +117.1 ms  leaf4  IP neighbor remote (installe | 45.0.0.179 dev br1000 lladdr 00:00:00:00:01:4f extern_learn  NOARP proto zebra 
+    +162.7 ms  leaf3  host route                   | 45.0.0.179 nhid 242 table 500 proto bgp metric 20 
+    +167.4 ms  leaf2  host route                   | 45.0.0.179 nhid 239 via 10.0.0.1 dev br500 table 500 proto bgp metric 20 onlink 
+    +167.1 ms  leaf1  host route                   | 45.0.0.179 nhid 239 via 10.0.0.2 dev br500 table 500 proto bgp metric 20 onlink 
+    +167.0 ms  leaf4  host route                   | 45.0.0.179 nhid 242 table 500 proto bgp metric 20 
+    +269.3 ms  leaf4  host route                   | 45.0.0.179 nhid 37 via 10.0.0.1 dev br500 table 500 proto bgp metric 20 onlink 
+    +270.5 ms  leaf3  host route                   | 45.0.0.179 nhid 37 via 10.0.0.1 dev br500 table 500 proto bgp metric 20 onlink 
+    +274.1 ms  leaf5  /32 route via VTEP 10.0.0.1  | 45.0.0.179 nhid 34 via 10.0.0.1 dev br500 table 500 proto bgp metric 20 onlink 
+    +274.5 ms  leaf1  host route deleted           | Deleted 45.0.0.179 nhid 239 via 10.0.0.2 dev br500 table 500 proto bgp metric 20 onlink 
+
+== EVPN state at the end of the move window
+(poll started 16:52:22.336900)
+leaf1: {'type': 'local', 'remoteVtep': None, 'localSequence': 53, 'remoteSequence': 52, 'isDuplicate': False}
+leaf2: {'type': 'remote', 'remoteVtep': '10.0.0.1', 'localSequence': 52, 'remoteSequence': 53, 'isDuplicate': False}
+leaf3: {'type': 'remote', 'remoteVtep': '10.0.0.1', 'localSequence': 53, 'remoteSequence': 53, 'isDuplicate': False}
+leaf4: {'type': 'remote', 'remoteVtep': '10.0.0.1', 'localSequence': 53, 'remoteSequence': 53, 'isDuplicate': False}
+leaf5: {'type': 'remote', 'remoteVtep': '10.0.0.1', 'localSequence': 53, 'remoteSequence': 53, 'isDuplicate': False}
+leaf5: 45.0.0.179/32 bgp (selected) via 10.0.0.1, 10.0.0.1
+leaf1: 2 RT-2 paths for the robot MAC in BGP
+leaf2: 4 RT-2 paths for the robot MAC in BGP

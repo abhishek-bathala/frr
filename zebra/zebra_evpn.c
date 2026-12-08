@@ -42,6 +42,12 @@
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_trace.h"
 
+/* Capstone prototype (step 55): keep a remote neighbor when only its MAC
+ * moved (see zebra_evpn_rem_macip_del()). Comment this line out and rebuild
+ * for stock behaviour.
+ */
+//#define CAPSTONE_KEEP_MOVED_NEIGH
+
 DEFINE_MTYPE_STATIC(ZEBRA, ZEVPN, "VNI hash");
 DEFINE_MTYPE_STATIC(ZEBRA, ZEVPN_VTEP, "VNI remote VTEP");
 
@@ -1615,6 +1621,32 @@ void zebra_evpn_rem_macip_del(vni_t vni, const struct ethaddr *macaddr, uint16_t
 			ipa_len ? ipaddr2str(ipaddr, buf1, sizeof(buf1)) : "");
 		return;
 	}
+
+#ifdef CAPSTONE_KEEP_MOVED_NEIGH
+	/* Capstone prototype (step 55): keep the IP when only the MAC moved.
+	 * When a host moves, its MAC route from the new VTEP can arrive before
+	 * the old VTEP withdraws the MAC+IP route. The host's IP and MAC are
+	 * unchanged, so the remote neighbor entry (IP -> MAC) is still right;
+	 * only the MAC's VTEP changed, and the MAC entry already points at the
+	 * new one. Deleting the neighbor here, and adding it back when the new
+	 * VTEP advertises MAC+IP, costs extra table changes on every leaf the
+	 * host isn't on. Keep it instead. The new VTEP's MAC+IP add then updates
+	 * it in place (zebra_evpn_neigh_remote_macip_add()).
+	 * Limitation: there is no timer, so if the new VTEP never advertises the
+	 * IP (the host really changed it), the kept entry stays until the MAC
+	 * or a later MAC+IP route replaces it.
+	 */
+	if (n && CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) && !mac->es &&
+	    CHECK_FLAG(mac->flags, ZEBRA_MAC_REMOTE) && vtep_ip &&
+	    ipaddr_is_same(&n->r_vtep_ip, vtep_ip) &&
+	    !ipaddr_is_same(&mac->fwd_info.r_vtep_ip, vtep_ip) &&
+	    !memcmp(n->emac.octet, mac->macaddr.octet, ETH_ALEN)) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("Keep remote neigh %pIA MAC %pEA VNI %u on MACIP DEL from VTEP %pIA: MAC already moved to VTEP %pIA",
+				   ipaddr, macaddr, vni, vtep_ip, &mac->fwd_info.r_vtep_ip);
+		return;
+	}
+#endif /* CAPSTONE_KEEP_MOVED_NEIGH */
 
 	/* Uninstall remote neighbor or MAC. */
 	if (n)

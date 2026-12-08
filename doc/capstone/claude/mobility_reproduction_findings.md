@@ -53,6 +53,37 @@ moves that learned the IP, the longest silence was 165 ms (median), so the
 overlap didn't remove the per-move outage; in this test the robot only keeps
 both links for ~76 ms. See [Make-before-break](#make-before-break-stress_mbb).
 
+**Limit update from the project lead: 25,000/s, routing table only.** The
+limit is 25,000 routing-table changes per second per router (each leaf or
+spine on its own, not the whole network), and it's
+stated for the routing table only (the robot's `/32` routes). Neighbor, MAC
+and next-hop changes aren't usually measured in industry, but they're still
+router work and still worth reducing, so they stay in the counts. Against it, a leaf the robot isn't attached to makes about
+**2 routing-table changes per move** (2.04 stock, 2.01 with the zebra change,
+9 leaves), worst move 3. At 2,500 moves/s that's about **20% of the limit**
+(30% for every move at the worst case). The zebra change doesn't change
+routing-table updates; the planned bgpd change targets them (about 1 per
+move, 10%). The 35,000/s figures and percentages below are the earlier
+reading of the limit, kept as history.
+
+**New direction from the project lead: count, don't time.** A router can
+make at most 35,000 routing table modifications per second. Timing in this
+simulation depends too much on the processor, so results should be counts
+that carry over to a real system (table updates or packets per robot move),
+for make-before-break. The millisecond figures elsewhere in this file are
+kept as history but are no longer evidence. First counts from the saved
+runs: a leaf not involved in a move makes **2 route changes**, or about
+**5.5 route, neighbor and MAC changes**, per move. At the large warehouse's
+2,500 moves per second that's 14% or 39% of the limit. See [Table updates
+per move](#table-updates-per-move-against-the-35000s-limit). A 5-robot run
+with the new counters gives 2.05 route changes and 5.69 route, neighbor and
+MAC changes per move on the busiest leaf (15% and 41%), and no VTEP next-hop
+churn. It also found that robots whose traffic falls back to a bystander leaf
+(leaf4) lose traffic: every one of the 36 moves the probes fully covered,
+against 0 of 56 for the others. That run ended with a test failure: the probe
+stream stopped before the last 8 moves. That's now fixed.
+See [Counts with 5 robots](#counts-with-5-robots-first-run-with-the-counters).
+
 **Make-before-break flip-flop: cause confirmed.** In the move-outage test,
 every leaf1 → leaf2 move flip-flopped (91–184 ms outage, +3 sequence),
 because the robot answered a flooded ARP on its old link. In one 10-move run
@@ -930,6 +961,766 @@ old one at +528 to +648 ms (overlap 508–572 ms).
   (`REPLAY_AFTER`) and then takes the snapshot before the next move can
   start.
 
+### Table updates per move, against the 35,000/s limit
+
+*Superseded limit: the lead later said the limit is 25,000/s and applies to the
+routing table only. See the "Limit update" paragraph at the top. The
+percentages in this and the following sections use the earlier 35,000/s
+reading.*
+
+Counted from the `ip monitor` and `bridge monitor` logs each leaf already
+saves (`move_outage/leafN_ip.log`, `leafN_fdb.log`), split into per-move
+windows. No new run. These logs repeat one change as several notifications
+(for example the bridge and VXLAN copies of a MAC entry, and FDB entries in
+both monitors), so each entry is counted only when its value changes:
+
+- **Route:** an add or delete of the robot's `/32` in VRF table 500.
+- **Neighbor:** the robot's IP entry being removed, or becoming local or
+  remote. Reachability-only state changes aren't counted.
+- **MAC:** the robot's MAC changing location (local port or remote VTEP).
+- **VTEP next hop:** a `10.0.0.x` entry on `br500` being added or removed.
+
+Updates per move, 50 moves, robot silent on its old link, 15 s gap (the 5 s
+gap gave the same averages to within 0.02):
+
+| Leaf | Route | Neighbor | MAC | VTEP next hop | Route + neighbor + MAC | All four |
+|---|---|---|---|---|---|---|
+| leaf1, leaf2 (in the move) | 1.00 | 1.5 | 1.00 | 1.0 | 3.5 | 4.5 |
+| leaf3, leaf4 (bystanders) | 2.00 | 2.50 | 1.00 | 1.98 | **5.50** | **7.48** |
+| leaf5 (L3 only) | 2.00 | 0 | 0 | 0 | 2.00 | 2.00 |
+
+Against the limit, for a bystander leaf, at the large warehouse's assumed
+2,500 moves per second (5,000 access points, 50,000 robots, 3 moves per
+robot per minute; see the target-scale table in
+[reproduction_next_steps.md](reproduction_next_steps.md)):
+
+| What counts as a modification | Per move | Updates/s at 2,500 moves/s | Share of 35,000 | Moves/s at the limit |
+|---|---|---|---|---|
+| Routes only | 2 | 5,000 | 14% | 17,500 |
+| Route + neighbor + MAC | 5.5 | 13,750 | 39% | 6,364 |
+| All four | 7.48 | 18,700 | 53% | 4,679 |
+| All four, worst single move seen (5 s run) | 9 | 22,500 | 64% | 3,889 |
+| All four, **robot still sending on its old link** (10-move run, leaf4) | 13.4 | 33,500 | **96%** | 2,612 |
+| Same, worst single move | 20 | 50,000 | **143%** | 1,750 |
+
+- **The flip-flop is the main threat to the limit.** Keeping the robot silent
+  on its old link cuts a bystander's average from 13.4 to 7.48 updates per
+  move. The flip-flop figures come from one 10-move run.
+- **A move is not one update.** Each bystander deletes the `/32` and adds it
+  back (2 changes) rather than replacing it in one.
+
+What these numbers can't yet show:
+- **What the 35,000 counts is undefined here.** Linux table notifications are
+  not the same as hardware writes. The lead should confirm which rows apply.
+- **VTEP next-hop churn is probably inflated.** The robot is the only host
+  using its VTEP in VRF 500, so that state is torn down and rebuilt on each
+  move. With other robots on the same leaf it would likely stay. That's
+  untested.
+- **Next-hop objects aren't counted.** The monitors don't include
+  `ip monitor nexthop`, though routes change `nhid`.
+- **BGP messages and packets per move aren't recorded.** There are no packet
+  captures or BGP counters in these runs. The test now has counters for BGP
+  UPDATEs, next-hop objects and ARP (step 45), but no run has used them yet.
+- **One robot, five leaves.** Scaling to 2,500 moves/s assumes every leaf
+  handles every move, moves are evenly spread (no bursts), and the count per
+  move doesn't change with more robots.
+
+### Counts with 5 robots (first run with the counters)
+
+Settings from `results.json`: `mbb`, 0.5 s overlap, `mbb_old_tx: off`,
+30 re-ARPs, DAD off, 5 robots, 20 moves each (100 moves), each robot moving
+every 5 s and staggered by 1 s. One run, in
+`~/packet_captures/mbb/move_counts_5robots_probe_stream_cut`. Every robot's sequence rose by
+1 per move, and no leaf flagged a duplicate.
+
+Table changes per move:
+
+| Leaf | Route | Neighbor | MAC | VTEP next hop | Next-hop objects | Route + neighbor + MAC | Worst move |
+|---|---|---|---|---|---|---|---|
+| leaf1 | 1.04 | 1.48 | 1.00 | 0 | 0.01 | 3.52 | 5 |
+| leaf2 | 1.01 | 1.47 | 1.00 | 0 | 0.01 | 3.48 | 5 |
+| leaf3 | 2.02 | 2.67 | 1.00 | 0 | 0.01 | **5.69** | 7 |
+| leaf4 | 2.03 | 2.66 | 1.00 | 0 | 0.01 | **5.69** | 7 |
+| leaf5 | 2.05 | 0 | 0 | 0 | 0.01 | 2.05 | 3 |
+
+Against the 35,000/s limit at the large warehouse's assumed 2,500 moves/s:
+
+| What counts as a modification | Per move (busiest leaf) | Updates/s | Share | Moves/s at the limit |
+|---|---|---|---|---|
+| Routes only | 2.05 | 5,125 | 15% | 17,073 |
+| Route + neighbor + MAC | 5.69 | 14,225 | 41% | 6,151 |
+| Everything counted | 5.70 | 14,250 | 41% | 6,140 |
+| Every move at this run's worst (route + neighbor + MAC) | 7 | 17,500 | 50% | 5,000 |
+
+- **The VTEP next-hop churn came from having one robot.** It was 1.98 per
+  move on a bystander with one robot and 0 with five. The 53% figure from the
+  one-robot runs overstated the load, and about 41% is the better estimate.
+- **Next-hop objects barely change** (0.01 per move).
+- **BGP UPDATE messages per move:** each leaf sent 6.10 and received 6.09;
+  each spine received 15.25 and sent 15.20–15.25. Leaf totals match spine
+  totals (3,050 sent by leaves, 3,050 received by spines; 3,045 sent by
+  spines, 3,045 received by leaves). No UPDATEs were seen in the baseline.
+  leaf5 has no robots but sends as many as leaf1. Those are most likely
+  routes relayed from one spine to the other, which the receiving spine
+  would drop because both are AS 65000 (`spine1/frr.conf:8`,
+  `spine2/frr.conf:8`). Confirming it needs a capture of the UPDATEs.
+- **ARP amplification:** the robots sent 32.67 ARPs per move, of which 31
+  are the test's configured ARPs. Each one led to **5.87 VXLAN packets** into
+  the fabric and **12.9 frames** out of robot access ports. The second figure
+  includes ports whose robot's radio is off. The absolute ARP count is a test
+  setting; the multipliers are the useful part. They fit 3 flood copies plus
+  3 gateway replies from other leaves, and 9 other robot ports plus 4 gateway
+  replies, but that breakdown is inferred.
+
+**New finding: which leaf the subnet route picks decides which robots lose
+traffic.**
+
+| Robots | Moves the probes fully covered | Moves with loss | Moves where leaf4 used its entry for the robot |
+|---|---|---|---|
+| robot1, robot2, robot4 | 56 | 0 | 0 |
+| robot3, robot5 | 36 | 36 | 36 |
+
+**The run failed at the end** (`robot4 move 19: no probes were sent`, in
+`exec.log`). Each robot's probe stream had a fixed 120 s duration, but the
+counter snapshots pushed the first move to 23.5 s after the streams started.
+The streams stopped partway through the last moves: 8 moves (robot3–5 move 19,
+all robots' move 20) had no probes at or after the move, and robot1 and robot2
+move 19 had partial windows. The table above leaves those 8 out. The results
+were saved before the failing assert. Table and BGP counts don't depend on
+the probes. Counts driven by traffic do: leaf ARP requests and leaf4's
+`DELAY` entries are missing for those 8 moves. The test now runs the streams
+until teardown.
+
+Every covered move matches: a move lost instructions exactly when leaf4, a bystander,
+put its entry for that robot into `DELAY`, meaning it had just used it to
+forward traffic. The likely path is that once leaf5 withdraws the `/32`, its
+subnet route hashes robot3's and robot5's traffic to leaf4, which has no entry
+for the robot until it hears a flooded ARP. Robots 1, 2 and 4 instead land on
+leaf1 or leaf2 (their only `REACHABLE` entries in most moves). leaf5's subnet
+next-hop group and the ARP exchange on leaf4 aren't captured, so the hash and
+the reason leaf4 can't resolve the robot are inferred. **This corrects the
+earlier reading that the subnet route "always lands on leaf2":** that held
+only for robot1's address. The one-robot runs couldn't show this case. How
+many probes are lost per move depends on timing, so only the pattern of which
+moves are affected is evidence.
+
+**Working hypothesis (step 46), not yet shown.** Three facts come from the
+saved run and test: leaf5's subnet route has a four-member next-hop group
+(`id 28 group 29/30/31/32`); every leaf's SVI shares one anycast gateway IP
+and MAC; and leaf4 sent 111 more VXLAN ARP packets than leaf3, which equals
+37 lossy moves × 3 flood copies. The hypothesis is that leaf4's ARP request
+carries the shared MAC, so the robot's reply stops at the robot's own leaf
+and never reaches leaf4. leaf4 can then only learn the robot from a later
+flooded ARP. The test now has counters that can confirm or rule this out: it
+predicts robot replies at the access ports and **0** of them arriving over
+VXLAN.
+
+### 5 robots again, with the gateway ARP counters
+
+Same settings as the previous section, after the probe-stream fix. One run, in
+`~/packet_captures/mbb/move_counts_5robots_gwarp`. It passed: every move had
+probes (at least 467), the baseline missed none, sequence rose by 1 per move,
+and no leaf flagged a duplicate.
+
+- **Counts repeat the previous run:** busiest leaf 2.00 route changes and 5.65
+  route + neighbor + MAC changes per move (14% and 40% of the limit at 2,500
+  moves/s), worst move 6. VTEP next-hop and next-hop object changes were 0.
+  BGP: 6.00 UPDATE messages sent and received per leaf per move, 15.00 per
+  spine. ARP per move is within 0.6 of the previous run.
+- **Loss by robot:** robot3 and robot5 lost traffic on **20 of 20** moves
+  each; robots 1, 2 and 4 on **0 of 20** each. It's the same robots as the
+  previous run.
+- **leaf5's subnet route is a four-way split across leaf1–leaf4:**
+  `ip nexthop show` on leaf5 has `id 34 group 35/36/37/38`, with 35–38 via
+  10.0.0.1–10.0.0.4. This confirms the earlier inference.
+- **leaf4 asked for the robot and never got an answer.** Leaves' own ARP
+  requests, whole run:
+
+| Leaf | robot1 | robot2 | robot3 | robot4 | robot5 | `REACHABLE` entries for those robots afterwards |
+|---|---|---|---|---|---|---|
+| leaf1 | 0 | 10 | 2 | 0 | 3 | robot2 10, robot3 2, robot5 2 |
+| leaf2 | 10 | 0 | 0 | 10 | 0 | robot1 10, robot4 11 |
+| leaf3 | 0 | 0 | 0 | 0 | 0 | – |
+| leaf4 | 0 | 0 | **20** | 0 | **20** | **none** (only 20 + 20 `DELAY`) |
+
+  leaf4 sent exactly one ARP request per move, only for the two robots that
+  lost traffic. `REACHABLE` means a leaf got a reply to its own ARP. leaf1
+  and leaf2, asking for robots attached to themselves, got one almost every
+  time. leaf4 got none in 40 requests. It only learned the robot later, as a
+  `DELAY` entry from one of the robot's flooded ARPs. The VXLAN-side counter
+  saw **0** ARP replies to the gateway MAC arriving at any leaf.
+- **Still open: did the robot reply, and where did the reply go?** The counter
+  for robot replies at the access ports read 0 everywhere, even though leaf1
+  and leaf2 clearly got replies. It was broken: it sat behind the port's
+  all-ARP counter, whose `action ok` ends classification. All counting
+  filters now use `action continue` (checked on a veth pair). A rerun can
+  show whether robots reply to leaf4's requests at their own leaf's port.
+
+So the evidence now shows the mechanism up to the last step. Fallback traffic
+lands on leaf4; leaf4 ARPs for the robot from the shared gateway address;
+nothing comes back to leaf4. That the robot's own leaf keeps the reply,
+because it owns the same MAC, is still inferred.
+
+**Rerun with the fixed reply counter** (`~/packet_captures/mbb/move_counts_5robots`,
+passed, same settings). Table, BGP and ARP counts were the same as the run
+before to within 0.05 per move. Robots 3 and 5 again lost traffic on 20 of 20
+moves each, and robots 1, 2 and 4 on 0 of 20. leaf4 again sent exactly 20 + 20
+requests for robots 3 and 5 and got no `REACHABLE` entry.
+
+| | leaf1's robot ports | leaf2's robot ports |
+|---|---|---|
+| Robot ARP replies to the gateway MAC (measured) | **33** | **41** |
+| Replies to the leaf's own requests (leaf1: robot2 10; leaf2: robot1 10, robot4 10) | 10 | 20 |
+| Replies to leaf4's requests, if the robot answered each one at its current leaf (robots 3 and 5 were on each leaf after 10 of their 20 moves each) | 20 | 20 |
+| Left over | 3 | 1 |
+
+Replies to the gateway MAC that crossed VXLAN to any leaf: **0**.
+
+**The mechanism is shown.** The robots did answer leaf4: the measured replies
+match the requests to within 4. The extra 4 are probably replies to unicast
+reachability checks, which don't leave the leaf and so aren't in the request
+counter; that's inferred. Each reply was addressed to the gateway MAC and
+entered the robot's own leaf, and none of them left that leaf over VXLAN. So
+leaf4 never got its answers. The counters are per leaf, not per robot, so the
+20/20 split of leaf4's replies is matched by the totals rather than seen
+directly. What exactly the robot's leaf does with the reply (hands it to its
+own SVI, or drops it) isn't measured. Either way, the result is that a
+bystander leaf can't resolve a robot behind another leaf while every leaf
+shares the gateway's IP and MAC.
+
+### VXLAN data-plane learning on (5 robots)
+
+Same settings as the gateway-ARP runs, with `VXLAN_LEARNING=on` (`results.json`:
+`vxlan_learning: true`), in `test_evpn_capstone_move_counts.py`. One run,
+passed, in `~/packet_captures/mbb/move_counts_5robots_learning_on`.
+
+- **The counts didn't change.** The busiest leaf (leaf3) made 2.00 route
+  changes and 5.65 route + neighbor + MAC changes per move, the same as with
+  learning off. BGP was 6.00 UPDATEs per leaf and 15.00 per spine. VXLAN
+  ARP copies from leaf1 and leaf2 rose by about 1 per move (64.4 against
+  63.3).
+- **The loss pattern didn't change.** Robots 3 and 5 lost traffic on 20 of 20
+  moves each, and robots 1, 2 and 4 on 0 of 20. leaf4 sent the same 20 + 20
+  ARP requests and got no replies (0 crossed VXLAN). Data-plane learning
+  tells a leaf which port a MAC is behind; it doesn't help a leaf learn which
+  MAC an IP has, which is what fails on leaf4.
+- **The old leaf writes the robot's MAC twice.** On leaf1 and leaf2, each
+  move where the leaf was the old leaf shows a data-plane entry
+  (`dev vni1000 master br1000`, no `extern_learn`) followed by EVPN's
+  `extern_learn` entry (50 data-plane entries on each). With learning off
+  there were none. leaf3 and leaf4, whose entries were already EVPN's
+  `extern_learn` ones, had none either. `move_counters.py` only counts a
+  change of location, so this second write wasn't in its MAC column at
+  first. It now counts a rewrite by a different writer too. Recounted, leaf1
+  and leaf2 make 1.50 MAC and about 3.98 route + neighbor + MAC changes per
+  move with learning on, against 1.00 and 3.48 with it off. The busiest leaf
+  (leaf3, 5.65) and the share of the limit (40%) don't change. Recounts of
+  the learning-off runs are unchanged.
+
+### Prototype: zebra keeps the IP when only the MAC moved (step 55, zebra half)
+
+A change in `zebra_evpn_rem_macip_del` (`zebra/zebra_evpn.c`): when the old
+leaf withdraws a robot's MAC+IP route but the robot's MAC already points at
+another leaf, zebra keeps the remote neighbor entry instead of deleting it.
+Not upstream; no timer; switched by `#ifdef CAPSTONE_KEEP_MOVED_NEIGH` (on).
+One run with the baseline's settings (MBB, 5 robots, 20 moves each, learning
+off), passed, in
+`~/packet_captures/mbb/move_counts_5robots_zebra_keep_neigh_entry`. Baseline:
+`move_counts_5robots` (stock FRR; the tree had no other FRR
+changes).
+
+| Per move | Stock | zebra change |
+|---|---|---|
+| leaf3, leaf4: route / neighbor / MAC | 2.00 / 2.65 / 1.00 | 2.00 / **0** / 1.00 |
+| leaf3, leaf4: total (worst move) | 5.65 (6) | **3.00** (3) |
+| leaf1, leaf2: total | 3.48 / 3.47 | 3.45 / 3.47 |
+| leaf5: total | 2.00 | 2.00 |
+| Robots losing traffic | robots 3 and 5, every move | **1 move in 100** (robot3 move 6, a different case) |
+| leaf4 ARP requests for robots | 40 (20 + 20), none answered | **0** |
+| BGP UPDATEs per leaf / spine | 6.00 / 15.00 | 6.00 / 15.00 |
+
+- **Leaves the robot isn't on make no neighbor changes at all.** leaf3's and
+  leaf4's monitor logs show no event for any robot IP during the 100 moves,
+  only deletes at teardown. The expected one update per move, when the new
+  leaf advertises MAC+IP, left no visible kernel change.
+- **The fallback traffic loss is gone.** leaf5 still drops and re-adds the
+  `/32` (2 route changes per move), so traffic still falls back to the subnet
+  route and still lands on leaf4 for robots 3 and 5. But leaf4 now keeps its
+  entry for the robot, so it doesn't need to ARP; it bridges the traffic to
+  the robot's new leaf.
+- **One move lost traffic in a different way.** In robot3's move 6 (11 of 488
+  probes, 1 instruction), leaf5 never withdrew the `/32`, the only such move
+  in 700 five-robot moves so far: the new leaf (leaf1) advertised the robot's
+  IP early, and leaf5 replaced the route in one change. Meanwhile leaf2
+  routed the `/32` to leaf1 (+280.7 ms) while leaf1 still routed it to leaf2
+  (deleted at +387.0 ms), so traffic looped between them; the loss ran from
+  +286 to +401 ms. Why leaf1 advertised early, and whether the zebra change
+  played a part, isn't known: the change only acts where the robot's MAC is
+  remote, and zebra debugging was off.
+- **Busiest leaf in this lab:** leaf2 at 3.47 per move (25% of the limit at
+  2,500 moves/s), down from 5.65 (40%). In a fabric with many access points,
+  nearly every move is one where a given leaf isn't the robot's old or new
+  leaf, so the 3.00 per move on leaf3/leaf4 (21%) is the figure that scales.
+- **Still to do:** the bgpd half, to turn the route's delete-and-add into one
+  update (leaf3, leaf4 and leaf5: 2 → 1). zebra debugging was off, so the
+  new code's log line wasn't captured; the evidence is the change in
+  behaviour.
+
+### 9 leaves and 10 robots, zebra change on (step 47)
+
+`LEAVES=9 ROBOTS=10`, 20 moves each (200 moves), MBB, learning off, with
+`CAPSTONE_KEEP_MOVED_NEIGH` on. One run, passed, in
+`~/packet_captures/mbb/move_counts_9leaves_10robots_zebra_keep_neigh_entry`.
+Robots still move between leaf1 and leaf2, so 6 of the 8 robot-VNI leaves
+(leaf3, 4, 6, 7, 8, 9) never have a robot attached. leaf5's subnet route
+spreads over all 8 (`group 28/29/30/39/63/74/98/99`).
+
+Stock run with the same settings (`#define` off):
+`~/packet_captures/mbb/move_counts_9leaves_10robots`, passed.
+
+| Per move | 5 leaves, zebra change | 9 leaves, stock | 9 leaves, zebra change |
+|---|---|---|---|
+| Leaves without robots: route / neighbor / MAC | 2.00 / 0 / 1.00 | 2.02–2.04 / 2.88 / 1.00 | 2.00–2.01 / 0 / 1.00 |
+| Leaves without robots: total (worst move) | 3.00 (3) | 5.91–5.92 (7) | 3.00–3.01 (4) |
+| leaf1 / leaf2 | 3.45 / 3.47 | 3.48 / 3.48 | 3.47 / 3.48 |
+| leaf5 | 2.00 | 2.04 | 2.01 |
+| BGP UPDATEs per leaf / spine | 6.00 / 15.00 | 6.04 / 27.18 | 6.04 / 27.18 |
+| ARP requests from leaves without robots (whole run) | 0 | 159, none answered | 0 |
+| Robots losing traffic | – | **9 of 10, every move** | none (1 loop-case move) |
+| Moves with loss | 1 of 100 | 180 of 200 | 1 of 200 |
+
+- **The cost per leaf doesn't grow with the fabric.** Each of the 6 leaves
+  without robots made the same 3 changes per move as leaf3 and leaf4 did with
+  5 leaves. Only the spines' BGP load grew, because each spine now talks to
+  9 leaves.
+- **Stock FRR loses traffic for 9 of 10 robots; the zebra change for none.**
+  With stock FRR, leaf3 (robots 1, 4, 6, 9), leaf4 (8), leaf6 (7, 10) and
+  leaf8 (3, 5) each ARPed once per move for the robots whose fallback landed
+  on them, and got no answer. Only robot2, whose fallback lands on leaf1,
+  was unaffected. With the change, none of those leaves ever ARPed. The
+  prediction was about 6 in 8; the hash put only 1 of 10 on an attached leaf.
+- **The loop case came back.** The only lossy move, robot3 move 12 (leaf2 →
+  leaf1, 11 probes, 1 instruction, +191 to +305 ms), is again a move where
+  leaf5 never withdrew the `/32` and the new leaf advertised the robot's IP
+  early. It's the same pattern as robot3 move 6 in the 5-robot zebra run.
+  The stock 9-leaf run had one too (robot1 move 11, leaf1 → leaf2, 10
+  probes), so it's an existing FRR race, not caused by the change.
+
+### Scaling ladder, stock FRR (step 58)
+
+`scale_ladder.sh stock`, zebra change off, 9 leaves (the run started before
+the switch to 5), MBB, DAD off, robot behaviour as agreed realistic (one ARP
+on joining the new leaf, old link silent during the overlap). Results were in
+`tests/topotests/bgp_evpn_capstone/scale_runs/stock_*`; all steps passed.
+The next stock ladder run replaced those raw files, so the figures below are
+the record. Step numbers follow the current five-step ladder.
+
+| Step | Moves | Lost traffic | Never recovered | Started without leaf5's `/32` | Extra seq bumps | Route changes per move, leaf without robots |
+|---|---|---|---|---|---|---|
+| 1. 10 robots, 5 s | 200 | 189 | 90 | 99 | 0 | 1.50 |
+| 2. 20 robots, 5 s | 400 | 372 | 176 | 197 | 0 | 1.57 |
+| 3. 20 robots, 3 s | 400 | 375 | 178 | 198 | 0 | 1.52 |
+| 4. 10 robots, 60 moves | 600 | 568 | 270 | 299 | 0 | 1.51 |
+| 5. 32 robots, 3 s | 640 | 622 | 308 | 312 | 0 | 1.54 |
+
+Step 5's real gap can't be checked (the raw files are gone). The same harness
+ran the shared-subnet ladder's 32-robot, 3 s step at a median 9.2 s between a
+robot's moves, so this step may also have run slower than 3 s.
+
+- **Mobility falls apart without re-ARPs.** When the robot sends only its one
+  ARP on joining the new leaf, about half of all moves never recover before
+  the robot moves again. For most robots it alternates: a move to the other
+  leaf leaves leaf5 without the robot's `/32` (robot1's move 1: withdrawn at
+  +355.5 ms, not back by the end of the window, 452 of 486 probes lost), and
+  the move back starts without the `/32` but recovers (robot1's move 2: leaf5
+  routes the `/32` to leaf1 at +306.4 ms). Robots whose fallback traffic lands
+  on a leaf they're attached to are mostly unaffected. The share doesn't grow
+  with robots, move rate or moves per robot: it's the IP-learning problem
+  plus the anycast ARP problem, not load.
+- **Why, inferred:** the robot's only ARP reaches the new leaf while it still
+  holds zebra's `NOARP` copy, so it's ignored, and nothing else teaches the new
+  leaf the IP; on the way back, the previous leaf still has its own entry. A
+  real robot would stay unreachable until it next ARPs.
+- **Against 25,000 routing-table changes per second per router:** about 1.5
+  changes per move on a leaf without robots (stuck moves never add the `/32`
+  back), so about 3,900 per second (15%) at 2,500 moves/s, worst move 4
+  (10,000/s, 40%). Mobility falls apart through reachability, not through the
+  routing-table limit.
+- **Removed from the ladder (context only, not evidence):** this run also had
+  a step with the robot answering ARP on its old link during the overlap
+  (`MBB_OLD_TX=on`, 30 re-ARPs). The user ruled that forced, undesired
+  behaviour out of the tests. For the record: the MAC flip-flopped on 180 of
+  200 moves, every move recovered, and leaves without robots made 4.00
+  routing-table changes per move (worst 6).
+
+### Scaling ladder, controller-initiated moves, stock FRR, 5 leaves (steps 58 and 59)
+
+`scale_ladder.sh stock` with `test_evpn_capstone_ctrlr_mv_init.py`: the
+controller sends each robot its move command over the network (3 attempts,
+1 s apart), and a robot that gets no command stays where it is. Zebra change
+off, 5 leaves, MBB, DAD off, robot behaviour as agreed realistic (one ARP on
+joining the new leaf, old link silent during the overlap, no traffic of its
+own). Results in `tests/topotests/bgp_evpn_capstone/scale_runs/stock_*`; all
+steps passed. Step numbers follow the current five-step ladder.
+
+| Step | Moves | Commands lost | Never recovered | Robots stuck by the end | Never got another command after the first loss | Route changes per move, leaf without robots |
+|---|---|---|---|---|---|---|
+| 1. 10 robots, 5 s | 200 | 114 | 120 | 6 of 10 | all 6 | 0.63 |
+| 2. 20 robots, 5 s | 400 | 230 | 245 | 15 of 20 | all 15 | 0.62 |
+| 3. 20 robots, 3 s | 400 | 270 | 284 | 16 of 20 | all 16 | 0.47 |
+| 4. 10 robots, 60 moves | 600 | 429 | 439 | 9 of 10 | all 9 | 0.42 |
+| 5. 32 robots, 3 s | 640 | 585 | 614 | **32 of 32** | all 32 | 0.11 |
+
+Step 5's real gap can't be checked (the raw files are gone). The same harness
+ran the shared-subnet ladder's 32-robot, 3 s step at a median 9.2 s between a
+robot's moves, so this step may also have run slower than 3 s.
+
+- **Mobility stops for good.** Once a move leaves a robot unreachable (the
+  `/32` withdrawn and not re-learned, as in the harness-driven ladder), the
+  controller's next command can't reach it. The robot stays on its leaf, still
+  unreachable, and no later command gets through: none of the stuck robots
+  ever got another command through. Example, step 5, robot1: moves 1–3 fine;
+  move 4 (leaf2 → leaf1) delivered, but leaf5 withdrew the `/32` at +312.5 ms
+  and it never came back; move 5's command was lost after 3 attempts, and so
+  was every one after it.
+- **It gets worse with more robots, more moves and faster moves:** 6 of 10
+  robots stuck after 20 moves, 9 of 10 after 60, 15–16 of 20, and all 32 of
+  32 at 3 s, most of them at their second move. With harness-driven moves
+  the same failure was temporary (the robot recovered by moving back); here
+  it's permanent, because moving needs the network that has lost the robot.
+- Routing-table changes per move fall (0.11–0.63 on a leaf without robots)
+  because stuck robots stop moving. Mobility falls apart through
+  reachability well before the routing-table limit comes into play.
+- **Removed from the ladder (context only, not evidence):** the run also had
+  the forced old-link step (`MBB_OLD_TX=on`, 30 re-ARPs), since ruled out as
+  undesired behaviour. For the record: the MAC flip-flopped on 133 of 200
+  moves, no command was lost, and leaves without robots made 3.77
+  routing-table changes per move (worst 7).
+- **Caveats:** the robot sends one ARP on joining and no traffic of its own,
+  which the user confirmed as the realistic robot for now; a robot that sent
+  its own traffic might be found again. The folders in `scale_runs/` use the
+  five-step names (`stock_1_…` to `stock_5_…`); the old-link step is in
+  `stock_context_oldtx_on_10r_gap5`. Why a few robots that had moved fine got stuck later
+  (for example robot1 at move 18 with 20 robots) isn't analyzed yet. The
+  9-leaf, harness-driven stock results above were replaced in `scale_runs/`
+  by this run; their figures are kept in the section above.
+
+### Scaling ladder, realistic settings, controller on the robots' subnet (steps 60 and 61)
+
+`scale_ladder.sh stock`: stock FRR, 5 leaves, controller-initiated moves, the
+controller at 45.0.0.51 on the robots' subnet, the robot an active-backup bond
+(one IP, one ARP table), one ARP per move, old link silent during the overlap.
+All five steps passed. Raw files are replaced by the next run; these figures
+are the record.
+
+| Step | Moves | Commands lost / retried | Never recovered | Moves that lost traffic | Route / route+neighbor+MAC per move, busiest leaf (worst move) |
+|---|---|---|---|---|---|
+| 1. 10 robots, 5 s | 200 | 0 / 0 | 0 | 11 (1–2 probes each) | 1.50 / 3.95 (2 / 5) |
+| 2. 20 robots, 5 s | 400 | 0 / 0 | 0 | 33 (1–3) | 1.54 / 4.02 (3 / 7) |
+| 3. 20 robots, 3 s | 400 | 0 / 0 | 0 | 33 (1–2) | 1.55 / 4.02 (3 / 7) |
+| 4. 10 robots, 60 moves | 600 | 0 / 0 | 0 | 21 (1) | 1.50 / 3.98 (2 / 5) |
+| 5. 32 robots, 3 s set (ran at a median 9.2 s per robot) | 640 | 0 / 0 | 0 | 49 (1) | 1.62 / 4.18 (3 / 7) |
+
+- **With the controller on the robots' subnet, mobility doesn't fall apart.**
+  No robot got stuck, every move command got through on the first attempt,
+  and every move recovered, up to 32 robots (step 5 was set to a 3 s gap, but
+  the harness kept up only with about 9.2 s between a robot's moves, from the
+  robots' command logs; steps 1–4 held their gaps). Compare the
+  separate-subnet ladder above, where up to 32 of 32 robots got stuck: the
+  difference is that bridged traffic only needs the MAC route, which arrives on
+  every move, while routed traffic needs the robot's IP.
+- **Brief losses on 3.5–8.3% of moves come from the order the leaves apply
+  the MAC update (inferred).** Each lost 1–3 probes, around +60 to +230 ms,
+  when the MAC route reaches the leaves. 138 of the 147 lossy moves had the old
+  leaf switch the robot's MAC before leaf5; when leaf5 switched first, moves
+  almost never lost anything. Likely: leaf5 still sends to the old leaf, which
+  already points the MAC back out the VXLAN port the frame arrived on, and the
+  bridge won't send it back out. Not captured; how often the race goes each way
+  depends on timing, so the rate isn't a carry-over figure.
+- **The IP-learning problem persists, but doesn't hurt bridged traffic.** The
+  new leaf learned the robot's IP on 5 of 200 moves (step 1) and 72 of 640
+  (step 5), so leaf5 withdraws the robot's `/32` on about half the moves.
+  Routed traffic from another subnet would hit that, as in the
+  separate-subnet ladder.
+- Routing-table load is about 1.5–1.6 changes per move on the busiest leaf
+  (worst move 3): about 15–16% of 25,000/s per router at 2,500 moves/s.
+
+### 100 robots, one move each every 12 s, stock FRR (ladder step `1_100r`)
+
+`scale_ladder.sh stock 5 5` (run as step 5 of the old ladder; now step 1, `1_100r`): stock FRR, the realistic settings (5 leaves,
+controller-initiated moves, controller on the robots' subnet, bonded robot,
+one ARP per move, old link silent during the overlap, DAD off), 100 robots,
+20 moves each, one move per robot every 12 s: 2,000 moves, about 8 per second
+across the fabric. All four tests passed. The run held its rate: a robot's
+moves were 11.76–12.24 s apart (median 12.00 s), and every move started within
+0.23 s of its schedule. With the robots standing still, none of the 204,733
+baseline probes failed (100 per second per robot, p99 round trip at most
+1.5 ms). No move command was lost or needed a retry.
+
+The 5.65-per-move table (step 55, zebra half, above), with this run added:
+
+| Per move | Stock, 5 robots | zebra change, 5 robots | **Stock, 100 robots, 12 s** |
+|---|---|---|---|
+| Leaves without robots: route / neighbor / MAC | 2.00 / 2.65 / 1.00 (leaf3, leaf4) | 2.00 / 0 / 1.00 | **1.61 / 1.54 / 1.00** (leaf3, leaf4, leaf5) |
+| Leaves without robots: total (worst move) | 5.65 (6) | 3.00 (3) | **4.15 (8)** |
+| leaf1, leaf2: total | 3.48 / 3.47 | 3.45 / 3.47 | **3.01 / 3.00** (worst 7) |
+| leaf5: total | 2.00 (routes only: controller on its own subnet) | 2.00 | **4.15** (a robot-VNI leaf without robots here) |
+| Routing table, busiest leaf, at 4,167 moves/s against 25,000/s per router | 8,333/s, 33% | 8,333/s, 33% | **6,729/s, 27%**; worst move 4 changes (16,667/s, 67%) |
+| Moves losing traffic | 40 of 100 (every move of robots 3 and 5) | 1 of 100 | **112 of 2,000 (5.6%)**: 110 lost 1 probe, 2 lost 2; none left the robot unreachable |
+| Leaves' own ARP requests for robots | 40 (leaf4), none answered | 0 | **0** |
+| BGP UPDATEs sent per move, per leaf / per spine | 6.00 / 15.00 | 6.00 / 15.00 | **5.35–6.06 / 15.13** |
+
+- **Not a pure scale-up.** The 5-robot columns come from the move-counts test
+  (the harness starts each move), with the controller on its own subnet, a
+  5 s gap and 30 re-ARPs per move. The new column uses the realistic settings
+  listed above.
+- **The lower total on leaves without robots isn't FRR doing better.** With
+  30 re-ARPs the new leaf relearned the robot's IP on every move, so the `/32`
+  was deleted and added back every time (2.00). With one ARP per move, on
+  about half the moves the old leaf's withdrawal deletes the `/32` and the new
+  leaf doesn't advertise the IP again during that move: leaf3 logged 0.54
+  deletes and 1.05 additions or replacements of robot routes per move. That's
+  the IP-learning problem again; bridged traffic from the controller doesn't
+  need the `/32`, routed traffic would.
+- **Per-move cost hardly changes with scale.** 10 robots at 5 s (ladder
+  step 1, above) cost 1.50 route and 3.95 route + neighbor + MAC changes per
+  move on the busiest leaf; 100 robots at 12 s cost 1.61 and 4.15, with the
+  worst move up from 5 to 8. The load on a router grows with the move rate,
+  not with the cost of each move.
+- **Mobility still holds with the controller on the robots' subnet.** 5.6% of
+  moves lost 1–2 probes, in line with 3.5–8.3% at 10–32 robots; no robot was
+  stranded. These losses come from the old leaf applying the MAC update
+  before leaf5: in 111 of the 112 losing moves the old leaf re-pointed the
+  robot's MAC first (see the 60-move section below for both runs).
+- At the large warehouse's rate (4,167 moves/s), the busiest leaf's routing
+  table averages 27% of the 25,000/s limit; a run of worst-case moves would
+  reach 67%.
+- ARP flooding grows with the robots: 102 ARP packets reached robot ports per
+  move on leaf1 and leaf2 (12 at 10 robots), since each robot's ARP request is
+  broadcast to every robot on the subnet.
+
+### 100 robots, 60 moves each, stock FRR (ladder step `3_100r_60moves`)
+
+`scale_ladder.sh stock 3 3`: the same settings as `1_100r` above, but 60
+moves per robot: 6,000 moves over 12 minutes. All four tests passed. The
+probes were ICMP echo, answered by each robot's kernel (`1_100r` used UDP
+probes echoed by a process on each robot; the change was made to cut the
+harness's own CPU load, see step 60 in the next-steps file). The run held its
+rate: every move started within 0.07 s of its schedule, none more than 0.6 s
+late. The baseline lost none of 315,330 probes (100 per second per robot).
+The pause detector saw two pauses of the whole VM during the moves (117 and
+132 ms); the 190 moves whose windows overlapped one are counted apart below.
+The VM averaged 3.15 of 6 cores busy, with at least 1.24 GB of memory
+available and 0.08 GB of swap in use. FRR's daemons used 0.02 cores each.
+
+| Per move | `1_100r`: 20 moves each | **`3_100r_60moves`: 60 moves each** |
+|---|---|---|
+| Leaves without robots: route / neighbor / MAC | 1.61 / 1.54 / 1.00 | **1.60 / 1.57 / 1.00** (leaf3; leaf4, leaf5 1.59 / 1.57 / 1.00) |
+| Leaves without robots: total (worst move) | 4.15 (8) | **4.17 (9)** |
+| leaf1, leaf2: total (worst move) | 3.01 / 3.00 (7) | **3.00 / 3.00 (7)** |
+| Routing table, busiest leaf, at 4,167 moves/s against 25,000/s per router | 6,729/s, 27%; worst move 4 (67%) | **6,658/s, 27%; worst move 5 (20,833/s, 83%)** |
+| Moves losing traffic | 112 of 2,000 (5.6%) | **477 of 5,810 without a VM pause (8.2%)**: 466 lost 1 probe, 10 lost 2, 1 lost 3; 8 more of the 190 paused moves |
+| Never recovered, started without leaf5's `/32`, didn't move, duplicate, extra sequence bump, command lost | 0 | **0** |
+| Longest outage | 25.2 ms | **20.8 ms** |
+| Leaves' own ARP requests for robots | 0 | **0** |
+| BGP UPDATEs sent per move, per leaf / per spine | 5.35–6.06 / 15.13 | **5.37–6.10 / 15.24** |
+| ARP packets to robot ports per move, leaf1 / leaf2 | 102.34 / 102.32 | **102.43 / 102.44** |
+
+- **Nothing builds up over a long run.** The share of moves losing a probe
+  stayed between 7.6% and 9.4% in every block of 10 moves (1–10: 8.5%,
+  11–20: 8.0%, 21–30: 7.7%, 31–40: 7.6%, 41–50: 9.4%, 51–60: 8.0%). The
+  per-move table changes match the 20-move run to within 0.03.
+- **The worst move rose to 5 routing-table changes** (83% of the limit if
+  every move at 4,167 moves/s were that bad). With three times the moves,
+  there were more chances for a rare worst case.
+- **The share of moves losing a probe varies between runs with the same
+  settings:** 5.6% (`1_100r`, UDP probes), 6.0% (the first 1,882 moves of an
+  earlier, stopped run of this step with ICMP probes, VM 1.9 cores busy) and
+  8.2% here (VM 3.15 cores busy). The next point explains what decides it.
+
+**Why moves lose a probe: the old leaf re-points the robot's MAC before
+leaf5 does.** Every losing move's outage starts within 0–5 ms before leaf5's
+kernel shows the robot's MAC pointing at the new leaf (all 112 in `1_100r`,
+all 477 here). Comparing, per move, when the old leaf and leaf5 re-point the
+MAC (kernel monitor timestamps):
+
+| | `1_100r` | `3_100r_60moves` |
+|---|---|---|
+| Losing moves where the old leaf re-pointed first | 111 of 112 (99%) | 467 of 477 (98%) |
+| Clean moves where the old leaf re-pointed first | 663 of 1,888 (35%) | 2,324 of 5,333 (44%) |
+| Loss share when the old leaf re-pointed first | 14.3% | 16.7% |
+| Loss share when leaf5 re-pointed first | 0.1% | 0.3% |
+| Old leaf's lead over leaf5 in losing moves (median) | 1.1 ms | 2.3 ms |
+
+So a probe is lost when leaf5 still sends it to the old leaf, but the old
+leaf has already moved the robot's MAC to the new leaf. The kernel source
+shows why the old leaf drops the probe instead of passing it on to the new
+leaf. In Linux v6.8 (`net/bridge/br_forward.c`; the VM runs Ubuntu's
+6.8.0-138 build, whose patches weren't checked), `should_deliver()` refuses
+a port when `skb->dev == p->dev`, that is, the frame would leave by the port
+it arrived on, unless that port has hairpin mode. `br_forward()` then frees
+the frame with `kfree_skb()`. In `br_input.c`, a known unicast destination
+goes to `br_forward()` with `local_rcv` false unless the bridge device is
+promiscuous. On the old leaf, the probe arrives on `vni1000` and the robot's
+MAC now points at `vni1000` (towards the new leaf's VTEP), so it's dropped.
+The test never sets hairpin mode on the VXLAN ports.
+
+Packet captures confirm it per probe (step 62). The run had 10 robots and 30
+moves each, with the same realistic settings and ICMP probes, and tcpdump on
+leaf1, leaf2 and leaf5. 11 of the 291 moves without a VM pause lost traffic
+(3.8%), 13 probes in all. Every one of the 13:
+- left leaf5 over VXLAN towards the robot's old leaf;
+- arrived at the old leaf on `vni1000` between 0.3 ms before and 1.8 ms
+  after the old leaf's kernel logged the re-point. The two arrivals just
+  before it are within the delay between the change and its monitor line;
+- then left the old leaf by no interface: not to the robot's port, not back
+  into VXLAN.
+
+As a control, all 11 probes that reached the old leaf over VXLAN within 1 s
+after the re-point left by no interface, and none was passed on. Every probe
+the old leaf received after re-pointing the MAC was dropped there.
+
+How often it costs a probe depends on how far apart the leaves
+apply the update, which on this VM depends on scheduling. That's consistent
+with the higher share in the busier run (old leaf first in 48% of moves,
+median lead 2.3 ms in losing moves, against 39% and 1.1 ms). Each loss was
+short: one 10 ms probe in 466 of the 477 losing moves.
+
+**Classification: not test-side, but not an FRR bug either.** Kept in this
+doc as a limitation of an FRR + Linux EVPN fabric, not as an FRR defect (the
+user's decision, after the capture run).
+- **Not test-side.** The probe is lost in the fabric's data plane, while
+  leaf5 and the old leaf disagree about where the robot is. The harness only
+  observes it: the lost probes are judged on kernel timestamps, the rate
+  held, and moves overlapping a VM pause are counted apart. The probes stand
+  in for the controller's real traffic to the robot, which would be lost the
+  same way. Changing the test to avoid it would hide a real loss.
+- **What FRR contributes:** each leaf's FRR applies the same EVPN update on
+  its own, with nothing ordering the remote leaves. FRR does this as EVPN
+  intends (RFC 7432 §15, MAC Mobility: the higher sequence number wins at
+  every leaf independently; it doesn't order the leaves).
+- **What drops the probe:** the Linux kernel bridge on the old leaf, not FRR
+  code (above).
+- **So it's a limitation of an FRR + Linux EVPN fabric, rather than an FRR
+  defect.** It's a real, small mobility cost: one 10 ms probe in about 8% of
+  moves.
+- **The rate doesn't carry over to real hardware.** On this VM every router
+  shares one machine's CPUs, so how far apart the leaves apply an update
+  partly reflects scheduling. On separate routers it would depend on BGP
+  propagation and each router's load instead.
+
+### 150 robots, 20 moves each, stock FRR (ladder step `2_150r`)
+
+`scale_ladder.sh stock 2 2`: the same settings with 150 robots (the test's
+cap), 20 moves each, ICMP probes: 3,000 moves, 12.5 per second across the
+fabric. All four tests passed. The rate held: every move started within 0.86 s
+of its schedule (3 s allowed), and 4 of 3,000 started more than 0.6 s late
+(1% allowed). The baseline lost none of 578,101 probes.
+
+**This run was short of memory, so read the losses with that in mind.** The
+VM started the baseline with 1.11 GB available and 1.44 GB of swap already in
+use, and swapped out 472 MB during the moves (lowest available 0.87 GB, swap
+up to 1.81 GB). It never crossed the low-memory stop (500 MB available, or
+over 10 MB/s of swap-out for 3 samples running). The pause detector saw 4 VM
+pauses (100, 116, 830 and 179 ms). The 830 ms one, at 17:09:12 UTC, came as
+the VM started swapping back in (3.7–6.5 MB/s for the next 30 s), so it was
+probably swapping rather than the host. The 299 moves that overlapped a pause
+are counted apart. Private memory, by kind of process: `mutini.py` 1,069 MB,
+robot agents 1,008 MB, commanders 990 MB, the test 247 MB, and FRR's daemons
+190 MB in all. The harness's per-robot helpers take nearly all of it. FRR's
+daemons used 0.02 cores each.
+
+| Per move | 100 robots, 60 moves | **150 robots, 20 moves** |
+|---|---|---|
+| Leaves without robots: route / neighbor / MAC (total, worst) | 1.60 / 1.57 / 1.00 (4.17, 9) | **1.56 / 1.56 / 1.00 (4.12, 8)** |
+| leaf1, leaf2: total (worst) | 3.00 / 3.00 (7) | **3.00 / 3.01 (6)** |
+| Routing table, busiest leaf, at 4,167 moves/s against 25,000/s per router | 6,658/s, 27%; worst move 83% | **6,514/s, 26%; worst move 3 (12,500/s, 50%)** |
+| Moves losing traffic, without a VM pause | 477 of 5,810 (8.2%) | **235 of 2,701 (8.7%)**: 226 lost 1 probe, 8 lost 2, 1 lost 4; 29 more of the 299 paused moves |
+| Never recovered, started without leaf5's `/32`, didn't move, duplicate, extra sequence bump, command lost | 0 | **0** |
+| Longest outage, moves without a pause | 20.8 ms | **27.0 ms** (84.5 ms in a paused move) |
+| BGP UPDATEs sent per move, per leaf / per spine | 5.37–6.10 / 15.24 | **5.17–6.07 / 15.17** |
+| ARP packets to robot ports per move, leaf1 / leaf2 | 102.4 / 102.4 | **152.4 / 152.4** |
+
+- **Per-move cost doesn't change from 100 to 150 robots.** Route, neighbor
+  and MAC changes per move stay within 0.05, and the UPDATEs per move are the
+  same. As at lower scales, a router's load grows with the move rate, not
+  with the cost of each move.
+- **The share of moves losing a probe doesn't grow with the robots either:**
+  8.7% here, against 8.2% at 100 robots. The 13.4% seen in an earlier, stopped
+  150-robot run came from the VM being 86% busy with the harness's own probe
+  traffic (UDP probes with one echo process per robot), not from the robots.
+- **Same cause as at 100 robots.** In 230 of the 235 losing moves (98%) the
+  old leaf re-pointed the robot's MAC before leaf5. The loss share was 16.4%
+  when the old leaf went first (230 of 1,406) and 0.4% when leaf5 did (5 of
+  1,295). Every losing move's outage started within 0–7 ms before leaf5's
+  update, except one.
+- **Swapping raised the loss share.** Moves that started while the VM was
+  swapping back in (17:09:11–17:09:40 UTC) lost a probe 13.9% of the time
+  (48 of 345), against 8.7% over the run. That fits the cause above: a
+  slowed VM spreads out when the leaves apply the same update.
+- **No build-up within the run:** by block of 5 moves, 10.1%, 9.7%, 8.7% and
+  6.5%.
+- **ARP flooding grows with the robots:** 152 ARP packets reached robot ports
+  per move on leaf1 and leaf2 (102 at 100 robots), since each robot's ARP is
+  broadcast to every robot on the subnet.
+
+### What triggers table changes, and what FRR batches today
+
+From the step 1 logs of the ladder above (robot1, moves 5 and 6; times from
+the radio switch) and from reading bgpd and zebra. Every mechanism cited below
+is also in upstream FRR master, at different line numbers.
+
+**Which packets cause which changes:**
+
+| Packet | Where it lands | Table change | Seen in |
+|---|---|---|---|
+| The robot's first frame on its new port | New leaf | MAC becomes local | Move 5: leaf2 learned the MAC at +8.4 ms, before the robot's ARP at +8.9 ms |
+| The robot's ARP for its gateway | New leaf | Neighbor learned as local, only if zebra's remote `NOARP` copy isn't there (the IP-learning problem) | Move 5: copy present, nothing learned. Move 6: leaf1 learned the IP and advertised it |
+| The same ARP, flooded over VXLAN (ARP suppression is off) | Every other leaf | A local `STALE` neighbor entry, only when the leaf has no entry for the robot | Move 6: leaf3 at +8.0 ms. Move 5 (entry present): no change. 1.0–1.3 VXLAN ARP copies per move on leaf3–5 |
+| BGP UPDATE: Type-2 MAC route with the new sequence number, from the new leaf | Every other leaf | MAC points at the new leaf. On the old leaf this turns its local MAC remote, which leads to the next row | 1.00 MAC changes per move on every leaf |
+| BGP UPDATE: the old leaf withdraws its MAC+IP route | Every other leaf | Neighbor deleted, `/32` deleted from table 500 | Move 5: neighbors at about +238 ms, routes at +288 ms |
+| BGP UPDATE: Type-2 MAC+IP route from the new leaf (only when it learned the IP) | Every other leaf | Remote neighbor installed, `/32` added | Move 6: leaf3 wrote the `/32` at +178.1 ms and again at +276.5 ms |
+
+So every routing-table change, the table the 25,000/s limit is stated for,
+comes from a BGP UPDATE.
+
+**What can be batched today:**
+
+| Step | Batching | Code |
+|---|---|---|
+| New leaf's zebra tells bgpd about a MAC or MAC+IP | None: one message each | `zebra/zebra_evpn_mac.c:998`–1043 |
+| bgpd to its peers | Routes waiting for the same peers share one UPDATE only if all their attributes are identical; waiting withdrawals can always share. A route updated again before it's sent replaces its queued copy | `bgpd/bgp_updgrp_packet.c:711`–953, 1038; `bgpd/bgp_updgrp_adv.c:523`, 646 |
+| bgpd hands received routes to zebra | Queued one entry per route, up to 1,000 per pass; a route that changes while queued sends only its last state. Each route is still its own message, though zebra could read several from one | `bgpd/bgp_zebra.c:1860`, 2096–2150; `bgpd/bgp_evpn.c:1217`–1276; `zebra/zebra_vxlan.c:4520` |
+| zebra writes MAC and neighbor entries to the kernel | Each queued separately, never merged. Netlink packs many into one system call: fewer calls, same number of table changes | `zebra/zebra_dplane.c:4786`; `zebra/kernel_netlink.c:1562` |
+| zebra writes routes to the kernel | A prefix is queued once, so repeated changes to one `/32` before zebra processes it become one write | `zebra/zebra_rib.c:3284` |
+
+Two things limit UPDATE packing for robots:
+- **Every Type-2 route carries its own MAC's mobility sequence number**
+  (`bgpd/bgp_evpn.c:2331`). MAC-only and MAC+IP routes also carry different
+  communities. Two robots share an UPDATE only if all of these match.
+- **bgpd doesn't wait.** The advertisement interval defaults to 0 for eBGP and
+  iBGP (`bgpd/bgpd.h:2542`), so bgpd sends on the next pass of its event loop
+  (`bgpd/bgp_fsm.c:1153`). The coalescing timer only applies when a session
+  comes up (`bgpd/bgp_updgrp_adv.c:1141`). Only routes queued in the same pass
+  get packed.
+
+**What this means for the limit:**
+- **Packing messages doesn't reduce table changes.** Each robot's `/32`,
+  neighbor and MAC are separate entries, so N moves cost each leaf at least N
+  changes, however many routes each UPDATE carries.
+- **Only merging changes to the same entry would.** FRR does that only while a
+  change is still queued (bgpd's queue to zebra, zebra's route queue), and not
+  for MAC or neighbor entries. A robot's changes arrive about 100 ms apart, so
+  they don't merge: both of leaf3's `/32` writes in move 6 reached the kernel.
+
+**Not confirmed:** leaves 3–5 have no robots but each sent 6 UPDATEs per move,
+as many as leaf1 and leaf2. FRR stops a leaf sending a route to a peer whose AS
+is already in the route's path only if `sender-as-path-loop-detection` is
+configured (`bgpd/bgp_route.c:2711`), and our configs don't set it. So these
+are likely relays back to the other spine (step 12), but this run had no BGP
+update debugs or capture to check. Either way they're messages, not table
+changes. Routes per UPDATE haven't been measured (steps 13 and 15).
+
 ## Second problem: the per-move outage
 
 Separate from the IP-learning failure, every move in the move-outage test cost
@@ -1115,15 +1906,41 @@ Add `CTRLER_SUBNET=shared` for `stress_shared`, or `ATTACH_DELAY=0.025`,
 Move-outage test, make-before-break (from the same directory):
 
 ```bash
-sudo -E MOVE_OUTAGE_MODE=mbb python3 -m pytest -s test_evpn_capstone_move_outage.py
+sudo -E MODE=mbb python3 -m pytest -s test_evpn_capstone_move_outage.py
 ```
 
-Options: `MOVE_OUTAGE_MBB_OVERLAP` (default 0.5 s), `MOVE_OUTAGE_MBB_OLD_TX`
+Each run also writes `counts.txt` (table changes, BGP UPDATEs and ARP
+packets per move; routing-table changes against the 25,000/s limit; and, in
+the move-counts test, moves that lost traffic, never recovered, or started
+without leaf5's `/32`). To recount the table
+changes of a saved run:
+
+```
+TZ=UTC python3 move_counters.py <run>/move_outage
+```
+
+Settings have no prefix in either test. Earlier sections of this file write
+them as `MOVE_OUTAGE_<NAME>`, the names used when those runs were made; both
+tests now read them as `<NAME>` (e.g. `MOVE_OUTAGE_ROBOTS` is now `ROBOTS`).
+
+`test_evpn_capstone_move_counts.py` is the same test with names that fit
+the counts (settings without a prefix, e.g. `ROBOTS=5 LEAVES=9`; results in
+`move_counts/`).
+
+`scale_ladder.sh` (move-counts test) runs a ladder of heavier settings and
+saves each step to `scale_runs/<step>/`, replaced by the next run of that
+step whatever its label (the results are kept as records in these docs, not
+as raw files): `sudo -E bash scale_ladder.sh stock`.
+
+`LEAVES=N` sets the number of leaves (default 5, leaf5 included;
+added leaves are leaf6, leaf7, … configured like leaf3).
+
+Options: `MBB_OVERLAP` (default 0.5 s), `MBB_OLD_TX`
 (`on` by default; `off` stops the robot sending on its old link during the
-overlap, though it still receives there), `MOVE_OUTAGE_REARP_COUNT`
-(default 30), `MOVE_OUTAGE_MOVES` (moves per robot, default 4),
-`MOVE_OUTAGE_DAD=off` (adds `no dup-addr-detection` so more than 4 moves can
-run), and `MOVE_OUTAGE_ROBOTS=N` (robots spread over leaf1 and leaf2, moves
-staggered across `MOVE_OUTAGE_GAP`). Results are in
+overlap, though it still receives there), `REARP_COUNT`
+(default 30), `MOVES` (moves per robot, default 4),
+`DAD=off` (adds `no dup-addr-detection` so more than 4 moves can
+run), and `ROBOTS=N` (robots spread over leaf1 and leaf2, moves
+staggered across `GAP`). Results are in
 `/tmp/topotests/bgp_evpn_capstone.test_evpn_capstone_move_outage/move_outage/`:
 `results.json` and one timeline per move.
