@@ -84,11 +84,43 @@ of the link, ingress and egress. A move from leaf A to leaf B:
 
 Both leaves' access ports stay up and bridged throughout: A's leaf only learns
 of the move through EVPN.
+
+Robot move (break-before-make, --move-mode bbm)
+-----------------------------------------------
+
+The old leaf is told the robot left, as if its access point reported the
+disassociation, and the robot reappears at the new leaf after a gap:
+
+  1. radio off at A's link;
+  2. DISASSOC to A's access-point program (below), which drops the robot
+     from A's leaf, so zebra withdraws the robot's routes;
+  3. wait until --gap seconds after step 1 (the robot is off the air);
+  4. radio on at B's link;
+  5. the robot's IP and default route move to B's link, and its neighbor
+     cache on that link is flushed;
+  6. one ping to the gateway out B's link;
+  7. POSITION(move_no, B).
+
+Access point (ap)
+-----------------
+
+One per robot leaf, in the leaf's namespace, for --move-mode bbm. It reads
+datagrams on a UNIX socket in the test's log directory (one filesystem for
+every namespace):
+
+  DISASSOC {"type":"DISASSOC","robot":"host11","ip":"45.0.0.11",
+            "mac":"00:00:00:00:00:11","port":"eth-host11","t_sent":...}
+           From a robot that just turned its radio off at this leaf. The
+           program deletes the robot's neighbor entry on the bridge and its
+           MAC on the access port (ip neigh del, bridge fdb del ... master),
+           the same two commands as the warehouse test's bbm mode.
+  END      {"type":"END"} from the test: exit.
 """
 
 import argparse
 import gc
 import json
+import os
 import select
 import socket
 import struct
@@ -147,16 +179,27 @@ class Robot:
     def __init__(self, args):
         self.name = args.name
         self.ip = args.ip  # with prefix length
+        self.mac = args.mac
         self.gw = args.gw
         self.controller = (args.controller, REPLY_PORT)
         self.interval = args.interval
+        self.mode = args.move_mode
         self.overlap = args.overlap
+        self.gap = args.gap
         self.old_tx = args.old_tx
         self.duration = args.duration
         self.ifaces = {}
         for item in args.link:
             leaf, iface = item.split("=", 1)
             self.ifaces[leaf] = iface
+        # bbm: each leaf's access-point socket.
+        self.ap = {}
+        for item in args.ap or []:
+            leaf, path = item.split("=", 1)
+            self.ap[leaf] = path
+        self.ap_sock = None
+        if self.ap:
+            self.ap_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.leaf_of = {iface: leaf for leaf, iface in self.ifaces.items()}
         self.cur = args.home
 
@@ -228,6 +271,65 @@ class Robot:
     # -- moving ------------------------------------------------------------
 
     def _move(self, move_no, to):
+        if self.mode == "bbm":
+            self._move_bbm(move_no, to)
+        else:
+            self._move_mbb(move_no, to)
+
+    def _move_bbm(self, move_no, to):
+        "Break-before-make: leave A, the AP reports it, gap, then join B."
+        old = self.cur
+        old_if = self.ifaces[old]
+        new_if = self.ifaces[to]
+        rec = {"move_no": move_no, "from": old, "to": to,
+               "t_start": time.time()}
+
+        cmd = self._radio(old_if, False)
+        if cmd:
+            self._sh(cmd)
+        rec["t_off"] = time.time()
+
+        path = self.ap.get(old)
+        if path:
+            try:
+                self.ap_sock.sendto(encode({
+                    "type": "DISASSOC", "robot": self.name,
+                    "ip": self.ip.split("/")[0], "mac": self.mac,
+                    "port": "eth-{}".format(self.name),
+                    "t_sent": time.time()}), path)
+            except OSError as exc:
+                self.cmd_errors.append([time.time(), "DISASSOC " + path,
+                                        str(exc)])
+        rec["t_disassoc"] = time.time()
+
+        time.sleep(max(0.0, rec["t_off"] + self.gap - time.time()))
+
+        cmd = self._radio(new_if, True)
+        if cmd:
+            self._sh(cmd)
+        rec["t_on"] = time.time()
+
+        self._sh(
+            "ip addr replace {ip} dev {new} && "
+            "ip route replace default via {gw} dev {new} && "
+            "ip addr del {ip} dev {old}; "
+            "ip neigh flush dev {new}".format(
+                ip=self.ip, gw=self.gw, new=new_if, old=old_if))
+        rec["t_ip"] = time.time()
+
+        subprocess.Popen(["ping", "-c", "1", "-W", "1", self.gw],
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+        rec["t_arp"] = time.time()
+
+        with self.lock:
+            self.cur = to
+            self.done_moves = move_no
+            self.pos_pending = move_no
+            self.moving = False
+            self.moves.append(rec)
+
+    def _move_mbb(self, move_no, to):
         old = self.cur
         old_if = self.ifaces[old]
         new_if = self.ifaces[to]
@@ -360,7 +462,7 @@ class Robot:
         self.stop.set()
         reporter.join(1)
         # Let a move in progress finish so its record is complete.
-        deadline = time.time() + self.overlap + 2
+        deadline = time.time() + max(self.overlap, self.gap) + 2
         while self.moving and time.time() < deadline:
             time.sleep(0.05)
 
@@ -376,6 +478,68 @@ class Robot:
             "end_t": self.end_t,
             "cmd_errors": self.cmd_errors,
         }, sys.stdout)
+        sys.stdout.flush()
+
+
+# ---------------------------------------------------------------------------
+# Access point (bbm)
+# ---------------------------------------------------------------------------
+
+
+class AccessPoint:
+    "Drops a robot from this leaf when the robot reports it left (DISASSOC)."
+
+    def __init__(self, args):
+        self.leaf = args.leaf
+        self.bridge = args.bridge
+        self.path = args.sock
+        self.duration = args.duration
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.sock.bind(self.path)
+        self.sock.settimeout(0.2)
+        self.events = []
+
+    @staticmethod
+    def _run(argv):
+        res = subprocess.run(argv, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+        return [res.returncode, res.stdout.decode(errors="replace").strip()]
+
+    def run(self):
+        t_end = time.time() + self.duration
+        while time.time() < t_end:
+            try:
+                data = self.sock.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                continue
+            t_rx = time.time()
+            msg = decode(data)
+            if msg is None:
+                continue
+            if msg.get("type") == "END":
+                break
+            if msg.get("type") != "DISASSOC":
+                continue
+            neigh = self._run(["ip", "neigh", "del", msg["ip"], "dev",
+                               self.bridge])
+            t_neigh = time.time()
+            fdb = self._run(["bridge", "fdb", "del", msg["mac"], "dev",
+                             msg["port"], "master"])
+            self.events.append({
+                "robot": msg.get("robot"), "t_sent": msg.get("t_sent"),
+                "t_rx": t_rx, "t_neigh_del": t_neigh, "t_fdb_del": time.time(),
+                "neigh": neigh, "fdb": fdb})
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+        json.dump({"leaf": self.leaf, "events": self.events}, sys.stdout)
         sys.stdout.flush()
 
 
@@ -639,10 +803,24 @@ def main():
     rob.add_argument("--home", required=True, help="leaf the robot starts on")
     rob.add_argument("--link", action="append", required=True,
                      help="leaf=iface, one per access link")
+    rob.add_argument("--mac", required=True)
     rob.add_argument("--interval", type=float, default=0.1)
-    rob.add_argument("--overlap", type=float, default=0.5)
+    rob.add_argument("--move-mode", choices=("mbb", "bbm"), default="mbb")
+    rob.add_argument("--overlap", type=float, default=0.5,
+                     help="mbb: seconds on both links")
+    rob.add_argument("--gap", type=float, default=0.05,
+                     help="bbm: seconds from radio off at the old leaf to "
+                     "radio on at the new one")
+    rob.add_argument("--ap", action="append",
+                     help="bbm: leaf=socket path of that leaf's access point")
     rob.add_argument("--old-tx", choices=("on", "off"), default="on")
     rob.add_argument("--duration", type=float, required=True)
+
+    ap = sub.add_parser("ap", help="access point program (bbm)")
+    ap.add_argument("--leaf", required=True)
+    ap.add_argument("--sock", required=True, help="UNIX socket path")
+    ap.add_argument("--bridge", required=True)
+    ap.add_argument("--duration", type=float, required=True)
 
     ctl = sub.add_parser("controller", help="controller program")
     ctl.add_argument("--robot", action="append", required=True,
@@ -666,6 +844,8 @@ def main():
     gc.disable()
     if args.mode == "robot":
         Robot(args).run()
+    elif args.mode == "ap":
+        AccessPoint(args).run()
     else:
         Controller(args).run()
 

@@ -54,10 +54,24 @@ The fleet (fleet_agent.py; its docstring lists every message field)
   reachable again. Before the first move, FLEET_BASELINE seconds of HOLDs
   measure the fabric with nothing moving.
 
-  A move is make-before-break: radio on at the new AP, IP and default route
-  to the new link, one ping to the gateway, FLEET_OVERLAP seconds on both
-  links, radio off at the old AP, then POSITION. With FLEET_OLD_TX=off the
-  robot stops transmitting on the old link once its IP has moved.
+  A move is make-before-break by default: radio on at the new AP, IP and
+  default route to the new link, one ping to the gateway, FLEET_OVERLAP
+  seconds on both links, radio off at the old AP, then POSITION. With
+  FLEET_OLD_TX=off the robot stops transmitting on the old link once its IP
+  has moved.
+
+  With FLEET_MOVE_MODE=bbm a move is break-before-make: radio off at the old
+  AP, which reports it (DISASSOC to an access-point program on the old leaf
+  that deletes the robot's neighbor entry and bridge MAC, as the warehouse
+  test's bbm mode does, so zebra withdraws the robot at once), FLEET_BBM_GAP
+  seconds off the air (from radio off to radio on), radio on at the new AP,
+  IP and default route to the new link, one ping to the gateway, then
+  POSITION. Access ports stay up in both modes. Per move it also records the
+  gap, when the old leaf dropped the robot, whether the new leaf still held
+  zebra's copy of the robot's IP at the break, the race margin (new leaf's
+  copy removed -> robot's radio on; negative = the robot arrived first) and
+  when leaf5 withdrew the /32. The audit doesn't check the mobility sequence
+  in this mode: a move whose withdraw arrived first starts again at 0.
 
 What is measured
 
@@ -132,7 +146,11 @@ Environment variables
                               FLEET_MOVE_INTERVAL)
   FLEET_INSTRUCTION_INTERVAL  seconds between HOLDs to one robot (default 0.1)
   FLEET_DEADLINE              max ACK round trip, seconds (default 0.1)
+  FLEET_MOVE_MODE             "mbb" (default) or "bbm" (break-before-make)
   FLEET_OVERLAP               make-before-break overlap, seconds (default 0.5)
+  FLEET_BBM_GAP               bbm: seconds from radio off at the old AP to
+                              radio on at the new one (default 0.05, about a
+                              fast Wi-Fi roam)
   FLEET_OLD_TX                "on" (default) or "off": robot transmits on
                               its old link during the overlap or not
   FLEET_DAD                   "off" (default) or "on" (FRR's default config)
@@ -161,6 +179,7 @@ import datetime
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -210,7 +229,10 @@ MOVE_INTERVAL = _env_float("FLEET_MOVE_INTERVAL", "10")
 MIN_STAY = _env_float("FLEET_MIN_STAY", str(MOVE_INTERVAL))
 INTERVAL = _env_float("FLEET_INSTRUCTION_INTERVAL", "0.1")
 DEADLINE = _env_float("FLEET_DEADLINE", "0.1")
+MOVE_MODE = _env_choice("FLEET_MOVE_MODE", "mbb", ("mbb", "bbm"))
+BBM = MOVE_MODE == "bbm"
 OVERLAP = _env_float("FLEET_OVERLAP", "0.5")
+GAP = _env_float("FLEET_BBM_GAP", "0.05")
 OLD_TX = _env_choice("FLEET_OLD_TX", "on", ("on", "off"))
 DAD = _env_choice("FLEET_DAD", "off", ("on", "off"))
 BASELINE = _env_float("FLEET_BASELINE", "10")
@@ -1223,15 +1245,60 @@ def _stop_post_monitors(tgen):
     return texts
 
 
+def _ap_sock(tgen, leaf):
+    "The UNIX socket of leaf's access-point program (bbm)."
+    return os.path.join(tgen.logdir, "ap_{}.sock".format(leaf))
+
+
+def _start_aps(tgen, seconds):
+    """bbm: one access-point program per robot leaf, in the leaf's
+    namespace. A robot leaving that leaf tells it (DISASSOC) and it drops the
+    robot from the leaf, as an AP reporting a disassociation would."""
+    procs = {}
+    for leaf in ROBOT_LEAVES:
+        path = _ap_sock(tgen, leaf)
+        procs[leaf] = tgen.net[leaf].popen(
+            _nice_prefix() + ["python3", AGENT, "ap", "--leaf", leaf,
+                              "--sock", path, "--bridge", ROBOT_BR,
+                              "--duration", str(int(seconds))],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    for leaf in ROBOT_LEAVES:
+        _, ok = topotest.run_and_expect(
+            lambda p=_ap_sock(tgen, leaf): os.path.exists(p), True,
+            count=50, wait=0.1)
+        assert ok, "{}: access point socket never appeared".format(leaf)
+    return procs
+
+
+def _finish_aps(tgen, procs):
+    "Stop the access points; return {leaf: log}."
+    if not procs:
+        return {}
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    for leaf in procs:
+        try:
+            sock.sendto(json.dumps({"type": "END"}).encode(),
+                        _ap_sock(tgen, leaf))
+        except OSError:
+            pass
+    sock.close()
+    return {leaf: _collect(proc, 30, "ap " + leaf)
+            for leaf, proc in procs.items()}
+
+
 def _start_robot(tgen, r, duration):
     cmd = _nice_prefix() + [
            "python3", AGENT, "robot", "--name", r["name"], "--ip", r["ip"],
+           "--mac", r["mac"],
            "--gw", r["gw"], "--controller", CONTROLLER_ADDR,
            "--home", r["home"], "--interval", str(INTERVAL),
-           "--overlap", str(OVERLAP), "--old-tx", OLD_TX,
+           "--move-mode", MOVE_MODE,
+           "--overlap", str(OVERLAP), "--gap", str(GAP), "--old-tx", OLD_TX,
            "--duration", str(duration)]
     for leaf, iface in r["ifaces"].items():
         cmd += ["--link", "{}={}".format(leaf, iface)]
+        if BBM:
+            cmd += ["--ap", "{}={}".format(leaf, _ap_sock(tgen, leaf))]
     return tgen.net[r["name"]].popen(cmd, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE)
 
@@ -1462,7 +1529,7 @@ def _ms(t, ref):
     return None if t is None or ref is None else round((t - ref) * 1000, 1)
 
 
-def _analyze_moves(ctl, robots, records, events):
+def _analyze_moves(ctl, robots, records, events, aps=None):
     moves = []
     positions = {}
     for name, move_no, at, t_rx, _, used in ctl["positions"]:
@@ -1482,11 +1549,16 @@ def _analyze_moves(ctl, robots, records, events):
             k = mv["move_no"]
             old, new = mv["from"], mv["to"]
             t_on = mv["t_on"]
+            # Fabric events count from the move's first radio change: radio
+            # on at the new leaf (mbb) or off at the old one (bbm).
+            t_win = min(t_on, mv["t_off"]) - 0.05
             # Fabric events are attributed to this move only until the
             # robot's next move starts.
             # The last move's window ends with the run: after it the robots
             # are silent and their entries age.
-            t_next = (robot_moves[i + 1]["t_on"] if i + 1 < len(robot_moves)
+            t_next = (min(robot_moves[i + 1]["t_on"],
+                          robot_moves[i + 1]["t_off"])
+                      if i + 1 < len(robot_moves)
                       else ctl.get("t_end") or float("inf"))
             new_lo = base.LEAVES[new]["lo"]
             move_recs = [x for x in recs if x["type"] == "MOVE"
@@ -1529,11 +1601,11 @@ def _analyze_moves(ctl, robots, records, events):
             # The leaf side of every robot link is eth-<robot>.
             port = "dev eth-{}".format(name)
             mac_local_new = _first(
-                fdb_new, t_on - 0.05,
+                fdb_new, t_win,
                 lambda ln: not ln.startswith("Deleted") and port in ln,
                 before=t_next)
             old_remote = _first(
-                fdb_old, t_on - 0.05,
+                fdb_old, t_win,
                 lambda ln: not ln.startswith("Deleted")
                 and "dev vni{}".format(ROBOT_VNI) in ln
                 and "dst {}".format(new_lo) in ln,
@@ -1546,23 +1618,23 @@ def _analyze_moves(ctl, robots, records, events):
                     and "dev eth-{}".format(name) in ln,
                     before=mv["t_off"] + 0.05)
             state_at_on = _neigh_state_before(neigh_new, r["addr"], t_on)
-            ip_learned = _first(neigh_new, t_on - 0.05, _is_kernel_learned,
+            ip_learned = _first(neigh_new, t_win, _is_kernel_learned,
                                 before=t_next)
             copy_removed = _first(
-                neigh_new, t_on - 0.05,
+                neigh_new, t_win,
                 lambda ln: ln.startswith("Deleted") or "FAILED" in ln,
                 before=t_next)
             l5_withdrawn = next((t for t, via in timeline
-                                 if t_on - 0.05 <= t < t_next
+                                 if t_win <= t < t_next
                                  and via is None), None)
             l5_new = next((t for t, via in timeline
-                           if t_on - 0.05 <= t < t_next and via == new_lo),
+                           if t_win <= t < t_next and via == new_lo),
                           None)
             via_at_informed = _route_at(timeline, t_informed) \
                 if t_informed else None
             # leaf5's /32 spread over several leaves (old and new) while
             # the old leaf's route is still there.
-            win = [(t, via) for t, via in timeline if t_on - 0.05 <= t < t_next]
+            win = [(t, via) for t, via in timeline if t_win <= t < t_next]
             ecmp_start = next((t for t, via in win if isinstance(via, tuple)),
                               None)
             ecmp_end = None if ecmp_start is None else next(
@@ -1574,7 +1646,7 @@ def _analyze_moves(ctl, robots, records, events):
                 if lf == new:
                     continue
                 hit = _first(
-                    _events(events, lf, "fdb", mac), t_on - 0.05,
+                    _events(events, lf, "fdb", mac), t_win,
                     lambda ln: not ln.startswith("Deleted")
                     and "dev vni{}".format(ROBOT_VNI) in ln
                     and "dst {}".format(new_lo) in ln,
@@ -1586,11 +1658,11 @@ def _analyze_moves(ctl, robots, records, events):
                 n_failed = sum(
                     1 for t, ln in _events(events, lf, "neigh",
                                            r["addr"] + " ")
-                    if t_on - 0.05 <= t < t_next and "FAILED" in ln
+                    if t_win <= t < t_next and "FAILED" in ln
                     and "proto zebra" not in ln)
                 if n_failed:
                     failed[lf] = n_failed
-            probe = _first(neigh_new, t_on - 0.05,
+            probe = _first(neigh_new, t_win,
                            lambda ln: "PROBE" in ln and "proto zebra" in ln
                            and "extern_learn" not in ln, before=t_next)
             # The state the probe entry went to next (FAILED = no answer).
@@ -1661,17 +1733,64 @@ def _analyze_moves(ctl, robots, records, events):
                     if isinstance(via_at_informed, tuple)
                     else VTEP_LEAF.get(via_at_informed, via_at_informed)),
             })
+            if BBM:
+                moves[-1].update(_bbm_move_fields(
+                    r, mv, old, (aps or {}).get(old), events, neigh_new,
+                    fdb_old, copy_removed, l5_withdrawn, t_next))
     moves.sort(key=lambda m: (m["t_move_sent"] or 0))
     return moves
+
+
+def _bbm_move_fields(r, mv, old, ap_log, events, neigh_new, fdb_old,
+                     copy_removed, l5_withdrawn, t_next):
+    """bbm only: the break and the race between the old leaf's withdraw and
+    the robot reaching the new leaf. Times in ms from the break (radio off
+    at the old leaf), except race_margin_ms."""
+    t_off, t_on = mv["t_off"], mv["t_on"]
+    port = "dev eth-{}".format(r["name"])
+    ev = None
+    for e in (ap_log or {}).get("events", []):
+        if e["robot"] == r["name"] and t_off - 0.01 <= e["t_rx"] < t_next:
+            ev = e
+            break
+    old_mac_del = _first(fdb_old, t_off - 0.05,
+                         lambda ln: ln.startswith("Deleted") and port in ln,
+                         before=t_next)
+    old_ip_del = _first(_events(events, old, "neigh", r["addr"] + " "),
+                        t_off - 0.05, lambda ln: ln.startswith("Deleted"),
+                        before=t_next)
+    copy_at_break = _is_zebra_copy(
+        _neigh_state_before(neigh_new, r["addr"], t_off))
+    # > 0: the new leaf's copy was gone before the robot arrived (the
+    # withdraw won); < 0: the robot arrived first.
+    margin = (_ms(t_on, copy_removed[0])
+              if copy_at_break and copy_removed else None)
+    return {
+        "radio_gap_ms": _ms(t_on, t_off),
+        "disassoc_rx_ms": _ms(ev and ev["t_rx"], t_off),
+        "disassoc_done_ms": _ms(ev and ev["t_fdb_del"], t_off),
+        "disassoc_rc": None if ev is None else [ev["neigh"][0],
+                                                ev["fdb"][0]],
+        "old_mac_deleted_ms": _ms(old_mac_del and old_mac_del[0], t_off),
+        "old_ip_deleted_ms": _ms(old_ip_del and old_ip_del[0], t_off),
+        "new_had_zebra_copy_at_break": copy_at_break,
+        "race_margin_ms": margin,
+        "leaf5_withdrawn_after_break_ms": _ms(l5_withdrawn, t_off),
+    }
 
 
 def _radio_on_at(log, home, t):
     "Set of leaves whose radio the robot had on at time t."
     on = {home}
     for mv in sorted(log["moves"], key=lambda m: m["t_on"]):
-        if t < mv["t_on"]:
+        if t < min(mv["t_on"], mv["t_off"]):
             break
-        on = {mv["from"], mv["to"]} if t < mv["t_off"] else {mv["to"]}
+        if mv["t_on"] <= mv["t_off"]:
+            # mbb: on both links until the old one goes off.
+            on = {mv["from"], mv["to"]} if t < mv["t_off"] else {mv["to"]}
+        else:
+            # bbm: off the air until the new link comes on.
+            on = set() if t < mv["t_on"] else {mv["to"]}
     return on
 
 
@@ -1930,10 +2049,15 @@ MOVE_STATS = ("move_ack_ms", "informed_ms", "first_rx_after_informed_ms",
               "leaf5_ecmp_past_old_off_ms", "leaf5_via_new_ms")
 
 
+BBM_MOVE_STATS = ("radio_gap_ms", "disassoc_rx_ms", "disassoc_done_ms",
+                  "old_mac_deleted_ms", "old_ip_deleted_ms", "race_margin_ms",
+                  "leaf5_withdrawn_after_break_ms")
+
+
 def _move_stats(moves):
     "Distribution of each per-move time, and how often it is missing."
     res = {}
-    for k in MOVE_STATS:
+    for k in MOVE_STATS + (BBM_MOVE_STATS if BBM else ()):
         vals = [m[k] for m in moves if m[k] is not None]
         res[k] = {"n": len(vals), "missing": len(moves) - len(vals),
                   "min": min(vals) if vals else None,
@@ -1959,6 +2083,21 @@ def _move_stats(moves):
         "probe_results": {},
         "leaf5_at_position": {},
     }
+    if BBM:
+        res["counts"].update({
+            "copy_at_break": sum(1 for m in moves
+                                 if m["new_had_zebra_copy_at_break"]),
+            # The robot reached the new leaf while it still held the copy.
+            "race_lost": sum(1 for m in moves if m["new_had_zebra_copy"]),
+            "race_margin_negative": sum(
+                1 for m in moves if m["race_margin_ms"] is not None
+                and m["race_margin_ms"] < 0),
+            "ip_not_learned": sum(1 for m in moves
+                                  if m["new_ip_learned_ms"] is None),
+            "disassoc_failed": sum(
+                1 for m in moves if m["disassoc_rc"] is None
+                or any(m["disassoc_rc"])),
+        })
     for m in moves:
         pr = str(m["new_probe_result"])
         res["counts"]["probe_results"][pr] = \
@@ -2139,7 +2278,7 @@ def test_fleet_start_state():
 
 
 def test_fleet_mobility():
-    "Run the fleet: controller-driven make-before-break moves."
+    "Run the fleet: controller-driven moves (FLEET_MOVE_MODE)."
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
@@ -2149,10 +2288,12 @@ def test_fleet_mobility():
     run_s = BASELINE + (MOVES + 1) * MOVE_INTERVAL + TAIL + STRAND + 30
     _announce(
         "{} robots, {} moves each every {} s (staggered, {:.2f} moves/s "
-        "fabric-wide, min stay {} s), HOLD every {} s, deadline {} s, mbb "
-        "overlap {} s, old-link tx {}, DAD {}".format(
+        "fabric-wide, min stay {} s), HOLD every {} s, deadline {} s, {}, "
+        "DAD {}".format(
             n, MOVES, MOVE_INTERVAL, n / MOVE_INTERVAL, MIN_STAY, INTERVAL,
-            DEADLINE, OVERLAP, OLD_TX, DAD))
+            DEADLINE,
+            "bbm gap {} s".format(GAP) if BBM else
+            "mbb overlap {} s, old-link tx {}".format(OVERLAP, OLD_TX), DAD))
 
     _install_counters(tgen)
     before = _read_counters(tgen)
@@ -2164,6 +2305,7 @@ def test_fleet_mobility():
     captures = (_start_arp_captures(tgen, run_s + 30, outdir)
                 if ARP_CAPTURE else {})
     traces = _start_traces(tgen, run_s + 30, outdir) if TRACE else {}
+    aps = _start_aps(tgen, run_s + 60) if BBM else {}
 
     # The robots have been silent since the start-state check: announce
     # them so no robot starts the run with an aged-out entry.
@@ -2185,6 +2327,7 @@ def test_fleet_mobility():
     robots = {name: _collect(
         proc, max(10, t_robots + run_s + 15 - time.time()), name)
         for name, proc in robot_procs.items()}
+    ap_logs = _finish_aps(tgen, aps)
     # The fabric state now, before the idle robots' entries can age.
     STATE["end"] = _snapshot(tgen)
     RESULTS["t_ctl_end"] = ctl["t_end"]
@@ -2203,6 +2346,9 @@ def test_fleet_mobility():
         json.dump(ctl, f)
     for name, log in robots.items():
         with open(os.path.join(outdir, "robot_{}.json".format(name)), "w") as f:
+            json.dump(log, f)
+    for leaf, log in ap_logs.items():
+        with open(os.path.join(outdir, "ap_{}.json".format(leaf)), "w") as f:
             json.dump(log, f)
 
     records = _classify(ctl, robots)
@@ -2258,7 +2404,7 @@ def test_fleet_mobility():
                 c["robot_rx_via"][x["via"]] = \
                     c["robot_rx_via"].get(x["via"], 0) + 1
 
-    moves = _analyze_moves(ctl, robots, records, events)
+    moves = _analyze_moves(ctl, robots, records, events, ap_logs)
     _print_tables(summary, per_robot, moves, counters, ctl)
     move_stats = _move_stats(moves)
     _announce("Per-move times over all {} moves (ms): {}".format(
@@ -2303,9 +2449,10 @@ def test_fleet_mobility():
             "move_interval": MOVE_INTERVAL, "min_stay": MIN_STAY,
             "instruction_interval": INTERVAL,
             "deadline": DEADLINE, "overlap": OVERLAP, "old_tx": OLD_TX,
+            "bbm_gap": GAP if BBM else None,
             "dad": DAD, "baseline": BASELINE, "tail": TAIL, "strand": STRAND,
             "arp_capture": ARP_CAPTURE,
-            "move_mode": "mbb",
+            "move_mode": MOVE_MODE,
             "num_robots": len(ROBOTS),
             "nice": NICE,
             "controller_nice": CONTROLLER_NICE,
@@ -2585,7 +2732,9 @@ def _audit_snapshot(snap, final, moves_done):
                             "{})".format([(x["rd"], x["ip"]) for x in mac_ip],
                                          r["addr"], rd_want))
         seqs = sorted({x["mm"] for x in mine})
-        if moves is not None and seqs != [moves]:
+        # bbm: a move whose withdraw arrived first starts again at sequence
+        # 0, so the sequence doesn't count moves; it is reported only.
+        if not BBM and moves is not None and seqs != [moves]:
             problems.append("bgp mobility sequence {} (want {} = moves "
                             "made)".format(seqs, moves))
         res[r["name"]] = {"at": at, "moves": moves, "problems": problems,

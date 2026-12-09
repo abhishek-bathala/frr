@@ -98,6 +98,34 @@ new leaf. On a saturated machine that window outlasted the 0.5 s overlap in
 334 of 800 moves, and 48 of 66 lost instructions fell in it. See [Fleet
 mobility](#fleet-mobility-test_evpn_capstone_fleet_mobilitypy).
 
+**Fleet, break-before-make, 8 and 40 robots (one run each, stock and fix):**
+the same fleet test, but each robot leaves its old leaf first. The old leaf
+drops it at once, as if the access point had reported it, and the robot
+comes back on at the new leaf about 60 ms later. The robot beat the old
+leaf's withdraw on every move in all four runs (the withdraw took about
+120 ms). With stock zebra the new leaf then failed to relearn the IP on 8
+of 13 and 40 of 57 moves. No robot finished its 8 moves, and the runs ended
+at the time cap after 13 of 64 and 57 of 320 moves, with 87.5% and 88.0% of
+instructions lost.
+With the zebra fix the IP was relearned in about 17 ms, but leaf5 still
+lost the robot's `/32` for about 75 ms on almost every move, and about one
+instruction per move was lost (54 of 7,568 at 8 robots). At 40 robots one
+move hit a window the fix doesn't cover and stranded that robot (1,633 of
+the 1,882 lost). Make-before-break with the fix lost none. See
+[Break-before-make fleet](#break-before-make-fleet-8-and-40-robots).
+
+**Extrapolation to the large warehouse (50,000 robots, with the fix; not
+run):** per move, each spine's bgpd used 4–6 ms of CPU and each robot
+leaf's bgpd and zebra about 3.5 ms each. That held from 8 to 100 robots.
+At the target's 2,500 moves/s that is about 9–15 CPUs per daemon, so one
+bgpd core runs out at roughly 3,300–5,000 robots. At that move rate,
+break-before-make's measured rates mean about 2,000 lost instructions
+and about 7 stranded robots per second (from one event, so very rough).
+Each move's gateway ARP would be copied to 4,999 leaves. A kernel
+neighbor-table test showed the fix's probe fails once a leaf's table is
+full and the withdraw comes first. See
+[Extrapolation to 50,000 robots](#extrapolation-to-50000-robots-with-the-fix).
+
 **Other teams' branches:** guna found the same `NOARP` mechanism on its own.
 Three branches carry a zebra patch that stops installing remote host IPs in
 the kernel. In lostone's one before/after pair it didn't reduce the misses
@@ -1114,12 +1142,32 @@ traces and analogy: [fleet_mobility_results.md](fleet_mobility_results.md).
   answer ended at leaf2's `br1000`; none reached leaf4.
 - A robot that the old leaf reached at first and then lost (host11 in both
   runs) was never reached again: its position was already confirmed, so it
-  sent nothing and was never relearned. Robots that kept repeating POSITION
+  sent nothing and was never relearned. The kernel only re-checks an
+  entry that is being used to send. An expired `REACHABLE` entry that
+  wasn't used in the last 5 s just goes `STALE`, and only the next send
+  moves `STALE` to `DELAY` and then a unicast probe (`net/core/neighbour.c`
+  at upstream 007722b8211f: `neigh_timer_handler` lines 1122-1160,
+  `__neigh_event_send` line 1249). The robot sends only POSITION (until an
+  instruction confirms it, `fleet_agent.py:335-337`) and ACKs. Robots that kept repeating POSITION
   recovered after 18.8–47.0 s, consistent with their own gateway entry
   expiring (`arp(7)`: 15–45 s plus a 5 s probe delay). Confirmed for host12
   in run C2: its unicast ARP re-check to the gateway at +28.79 s is what
   made leaf2 learn it.
 - No MAC flip-flop in either run.
+- **Which robots ended without a `/32` (run B).** The new leaf held
+  zebra's copy on the last move of 7 of 8 robots, but only 4 ended without
+  a `/32`: host11 (stuck since move 1), host12, host21 and host31. All four
+  were "hashed leaf = old leaf" moves. The old leaf delivered through its own
+  entry, so the new leaf never had to ask for the robot. Only the robot's own
+  gateway re-check could relearn it, and that didn't come before the run
+  ended (29–36 s after those moves). host12 was still being reached through
+  the old leaf at the end (0 of 284 HOLDs lost). The others got their `/32`
+  back:
+  - host41: no copy on the new leaf;
+  - host22: hashed leaf = new leaf, which asked and learned the IP at
+    +589 ms;
+  - host32 and host42: the robot's own gateway re-check, at +37.1 s and
+    +34.1 s.
 - **With the zebra fix (step 49, run D,
   `fleet_8x8_minstay_10s_probefix`): 0 of 7,576 instructions missed**,
   against 7,656–8,397 missed after moves started in three stock runs with
@@ -1175,6 +1223,19 @@ traces and analogy: [fleet_mobility_results.md](fleet_mobility_results.md).
   outlasted the old radio in 334 of 800 moves. 48 of that run's 66 lost
   instructions were sent in that window. That run had no packet trace, so
   where they were dropped isn't known.
+- **The two-leaf split isn't caused by the fix; the fix makes it happen on
+  every move.** Counting `/32` installs whose nexthop group holds two robot
+  leaves in leaf5's route monitor: stock runs B, C and C2 had 11, 14 and 11
+  (run B had 11 moves where the new leaf learned the IP at once), and fix
+  runs D, D2 and D3 had 64 of 64 each. With stock zebra the new leaf
+  usually never advertised MAC+IP, so leaf5 went from the old leaf to no
+  `/32`, not to both leaves.
+- **The fix doesn't stop every `/32` withdraw on a saturated machine.** In
+  the 28 moves where leaf5 withdrew the `/32` in the first 100-robot run,
+  the new leaf had already probed and learned the IP, 123–1,184 ms (median
+  505 ms) before the withdraw. So the probe wasn't too late; the new leaf's
+  MAC+IP route reached leaf5 after the old leaf's withdraw. Why it was that
+  slow isn't traced. The final 100-robot runs had no withdraws.
 - **Silent robots age out on this VM's kernel.** The kernel's periodic
   neighbor cleanup runs once the table holds 128 entries, counting zebra's
   `extern_learn` copies. It then deletes an ordinary entry unused for 60 s
@@ -1182,6 +1243,262 @@ traces and analogy: [fleet_mobility_results.md](fleet_mobility_results.md).
   namespace (243 entries at 40 robots, up to 555 at 100). So after a
   100-robot run, robots silent for about 50 s lost their IP everywhere (24
   of 100 in one run). Robots that keep talking aren't affected.
+
+### Break-before-make fleet, 8 and 40 robots
+
+Same test and harness as the final make-before-break runs (`final_008`,
+`final_040`): 4 robot leaves, controller on leaf5, every robot moving every
+10 s, 8 moves each, a HOLD every 100 ms, packet trace on, duplicate
+detection off. What changes (`FLEET_MOVE_MODE=bbm`, `FLEET_BBM_GAP=0.05`):
+
+- **The break:** the robot turns its radio off at the old leaf and tells
+  that leaf's access-point program (`fleet_agent.py ap`), which deletes the
+  robot's neighbor entry and bridge MAC there. This is the warehouse test's
+  bbm mode, done by a program on each leaf. The old leaf had dropped the
+  robot 6.7–7.2 ms (median) after the break, at most 17.8 ms. This is the
+  best case: a real fabric would first have to find out.
+- **The gap:** the radio comes on at the new leaf 60 ms (median) after
+  going off at the old one, about a fast Wi-Fi roam. Access ports stay up.
+- **The report:** the robot sends POSITION as soon as it is back on. In
+  make-before-break it reported after the 0.5 s overlap, so the fabric had
+  0.5 s more to settle before the controller resumed HOLDs.
+
+Runs in `~/packet_captures/bbm/fleet_scale/` (`fleet/fleet_results.json`
+per run; `comparison_rows.json` holds the figures below).
+
+| | bbm 8, stock | bbm 8, fix | bbm 40, stock | bbm 40, fix | mbb 8, fix | mbb 40, fix |
+|---|---|---|---|---|---|---|
+| Moves done / planned | 13 / 64 | 64 / 64 | 57 / 320 | 314 / 320 | 64 / 64 | 320 / 320 |
+| Controller ended | time cap | done | time cap | time cap | done | done |
+| Instructions sent | 15,391 | 7,568 | 77,060 | 77,874 | 7,579 | 38,255 |
+| Lost | 13,470 | 54 | 67,815 | 1,882 | 0 | 0 |
+| of which MOVE resends | 12,872 | 0 | 65,274 | 1,613 | 0 | 0 |
+| Late (ACK over 100 ms) | 39 | 0 | 41 | 0 | 1 | 3 |
+| Robots that didn't finish all moves | 8 | 0 | 40 | 1 | 0 | 0 |
+| New leaf held zebra's copy at radio-on | 13 of 13 | 64 of 64 | 57 of 57 | 314 of 314 | 64 of 64 | 320 of 320 |
+| IP not learned by the new leaf | 8 | 0 | 40 | 1 | 0 | 0 |
+| IP learned after radio-on, median | 198 ms | 17 ms | 161 ms | 17 ms | 19 ms | 21 ms |
+| leaf5 `/32` withdrawn | 13 | 64 | 57 | 305 | 0 | 0 |
+| leaf5 `/32` via new leaf after radio-on, median | 358 ms | 184 ms | 322 ms | 184 ms | 291 ms | 292 ms |
+| Moves with a missed HOLD after POSITION | 11 | 53 | 45 | 234 | 1 | 3 |
+| First on-time instruction after POSITION, median / max | 0.3 ms / 37 s | 100 ms / 200 ms | 0 ms / 49 s | 100 ms / 203 ms | 0 ms / 0.4 ms | 0 ms / 9.5 ms |
+
+The machine was quiet in all four runs (mean CPU busy 0.8–7.4% during the
+moves) and no instruction waited for a program, so the losses are the
+fabric's.
+
+**The robot wins the race on every move at a 60 ms gap.** The new leaf
+still held zebra's `NOARP` copy of the robot's IP when the robot came on in
+all 448 moves. With stock zebra the copy went 120 ms (median) after the
+break, 57–76 ms after the robot came on in the 8-robot run. That is the same
+~120 ms withdraw as in the 8-robot stress runs ([Withdraw latency against
+robot arrival](#withdraw-latency-against-robot-arrival)), so a 60 ms roam
+can't beat it.
+
+**Stock zebra: break-before-make is worse than make-before-break.** The
+withdraw deleted the copy after the kernel had ignored the robot's ARP, so
+no leaf had the IP. leaf5 withdrew the `/32` 170 ms (median) after the
+break. On the moves where the IP was never learned, the `/24` sent the
+robot's traffic to one hashed leaf, which couldn't resolve it. The trace
+shows 13,465 of 13,470 lost instructions (8 robots) last seen arriving
+routed at a robot leaf (`leafN:vni500:in`). A robot that can't be reached
+can't get its next MOVE, so no robot finished its moves and most of the
+loss is MOVE resends.
+
+**With the fix: no stranded robots at 8, but about one instruction lost
+per move.** The new leaf probed its copy and learned the IP in 17 ms
+(median). Even so, the old leaf's withdraw removed leaf5's `/32` 170 ms
+after the break, and the new leaf's MAC+IP route arrived 75 ms (median)
+later. In make-before-break the `/32` moved straight from the old leaf to
+the new one and was never withdrawn. The controller resumes HOLDs about
+80 ms after radio-on, before that withdraw. Where the 54 lost instructions
+of the 8-robot run went, from the packet trace:
+
+- 52 were sent while leaf5's `/32` still pointed at the old leaf
+  (`l5_stale`). 2 were sent in the window without a `/32`, and 50 of the
+  52 sent in that window got through.
+- **The old leaf picks the robot up again from its own ARP.** For example,
+  host11's move 2, leaf2 → leaf3 (`bbm_008_fix/fleet/leaf2_fdb.txt`,
+  `leaf2_neigh.txt`):
+  - +8 ms: the access-point program deletes host11's MAC on leaf2.
+  - +77 ms: host11 comes on at leaf3 and ARPs for the anycast gateway. The
+    ARP is flooded to every leaf, so leaf2's bridge learns host11's MAC on
+    `vni1000` and leaf2's kernel makes a `STALE` neighbor entry for it.
+  - leaf2 then bridges the instruction to its VXLAN device. That device's
+    entry for host11's MAC still pointed at leaf1 (`dst 10.0.0.1 self`), the
+    leaf host11 had left two moves earlier. The entry was in the run-start
+    snapshot (line 121), and nothing deleted it while host11 was local on
+    leaf2. The next change is at line 269, 193 ms after this break.
+  - leaf1 had no entry for the MAC and flooded the frame out its access
+    ports, where host11 wasn't.
+- Make-before-break never uses this leftover entry: the old leaf keeps the
+  robot local until zebra replaces the entry with one for the new leaf.
+- Why the VXLAN entry outlives the move to leaf2 isn't traced in zebra's or
+  the kernel's source.
+
+**At 40 robots, one move fell in a window the fix doesn't cover.** In 6
+of 314 moves the withdraw reached the new leaf 11–19 ms after the robot
+came on, about when its MAC became local, and no probe was sent. In 5 of
+them the copy went 11–18 ms after radio-on and the new leaf learned the IP
+itself 16–26 ms after radio-on. That fits the robot's ARP, sent about 15 ms
+after radio-on, finding no copy, but it isn't traced. The sixth stranded the
+robot. host32's move 2,
+leaf4 → leaf1 (`bbm_040_fix/fleet/leaf1_*.txt`, ms after the break):
+
+| ms after the break | On leaf1 |
+|---|---|
+| +61 | host32's radio comes on |
+| ~+77 | its gateway ARP arrives (the IP commands took 15 ms first); the `NOARP` copy is still there, so the kernel ignores it |
+| +79.3 | the MAC is learned locally |
+| +80.0–80.1 | leaf4's withdraw deletes the remote MAC and the copy |
+
+- No `PROBE` entry ever appears. The fix probes only a neighbor that zebra
+  still holds as remote when it handles the MAC becoming local
+  (`zebra_evpn_process_neigh_on_local_mac_change`,
+  `zebra/zebra_evpn_neigh.c`, commit 795c0834f8). So zebra must have handled
+  the withdraw first. That order is inferred from the kernel events; zebra
+  debug logging was off.
+- After that, the `/24` hashed host32's traffic to leaf4. leaf4's entry for
+  host32 went `FAILED` 53 times, consistent with the robot answering to the
+  anycast gateway MAC on its own leaf.
+- Its next MOVE never arrived, so the robot was lost for the rest of the
+  run: 1,633 of the run's 1,882 lost instructions. The controller hit its
+  time cap. Without host32, 249 HOLDs were lost over 312 moves.
+
+**Caveats:**
+- One run per configuration.
+- One gap only (60 ms). Where a longer gap starts winning the race in the
+  fleet isn't measured.
+- Detection of the break is instant here.
+- POSITION timing differs from make-before-break (see above).
+
+### Extrapolation to 50,000 robots (with the fix)
+
+Not run: this is a projection from the 8, 40 and 100-robot fleet runs plus
+one kernel test. The target is the proposal's large warehouse
+([reproduction_next_steps.md, Target scale](reproduction_next_steps.md#target-scale-the-proposals-example-warehouses)):
+50,000 robots, 5,000 access-point leaves, 10 robots per leaf, 3 moves per
+robot per minute, so 2,500 moves/s across the whole fabric.
+
+**Measured basis.** This is daemon CPU during the move phase of the final
+make-before-break runs with the fix, computed from `fleet/fleet_load.json`
+in `~/packet_captures/mbb/fleet_scale/final_*`. CPU is in CPUs (1.0 is one
+core). The move phase runs from the first MOVE sent to the last.
+
+| Run | Moves/s | Spine bgpd (ms per move) | Robot-leaf bgpd (ms per move) | Robot-leaf zebra (ms per move) |
+|---|---|---|---|---|
+| `final_008` | 0.77 | 4.9 | 3.6 | 3.4 |
+| `final_040` | 3.82 | 6.0 | 4.5 | 4.0 |
+| `final_100` | 9.52 | 4.1 | 3.4 | 3.5 |
+| `final_100r` | 9.51 | 4.0 | 3.6 | 3.7 |
+
+- The cost per move stayed flat across a 12× range of move rate. Daemon
+  CPU in the baseline phase was about 0.001.
+- The fabric's per-move latencies were also flat. The p50 for "old leaf
+  points at new" was 136.0, 136.7 and 136.4 ms. leaf5's `/32` via the new
+  leaf was 291.0, 291.8 and 290.1 ms. Fixed delays set them at this scale,
+  not CPU. Which delays isn't traced.
+- Every robot leaf imports VNI 1000 and leaf5 imports the robots' MAC+IP
+  routes. So every leaf's bgpd and zebra handle every move in the fabric,
+  not just the two leaves involved. leaf5's bgpd used 0.026–0.029 CPU at
+  100 robots.
+
+**Projected issues, in the order they would appear as the fleet grows:**
+
+1. **bgpd and zebra run out of CPU at a few thousand robots (in this VM).**
+   - One core at 4–6 ms per move handles about 170–250 moves/s, which is
+     3,300–5,000 robots at 3 moves/min.
+   - At 2,500 moves/s each leaf's bgpd and zebra would need about 8.5–11
+     CPUs. Each spine's bgpd would need 10–15, measured with 5 peers
+     instead of 5,000. How spine cost grows with peer count isn't measured.
+   - bgpd moves only packet I/O to its own thread ("Implements packet I/O
+     in a pthread", `bgpd/bgp_io.c` header), so route processing can't
+     spread across cores.
+   - Faster hardware lowers the ms per move, but it would need to be about
+     10× faster.
+   - Past that point, the latencies that are flat now would start growing
+     with the queue.
+2. **Break-before-make's per-move losses become a steady stream.** The
+   rates come from `bbm_008_fix` and `bbm_040_fix`, multiplied by
+   2,500 moves/s, and assume today's timings hold, which item 1 says they
+   won't.
+   - **Lost instructions:** about 0.8 per move (54/64, and 249/314 without
+     host32), so about 2,000/s.
+   - **Robots without a `/32` on leaf5:** about 74 ms per move. By
+     Little's law (average count = arrival rate × time each spends), about
+     180 robots are in that state at any moment.
+   - **Stranded robots:** 1 in 378 moves with the fix. That is about 7/s,
+     with a 95% Poisson range of 0.17–37/s from a single event. A stranded
+     robot doesn't recover: its next MOVE never arrives. Even the low end
+     is about 600 robots an hour.
+   - **Getting worse under load (reasoned, not measured):** a stranding
+     needs the old leaf's withdraw to reach zebra just before the local
+     MAC. Under load both wait in zebra's queues, so that order should
+     come up more often.
+   - **Make-before-break doesn't have this window.** zebra sends the new
+     local MAC to bgpd and queues the probe in the same function
+     (`zebra/zebra_evpn_mac.c:2364-2370`). The old leaf withdraws only
+     after it gets that advertisement, so the withdraw can't arrive before
+     the probe.
+3. **Every move's ARP reaches the whole fabric.** The ARP-flooding formulas
+   fit 4 and 10 leaves exactly ([ARP flooding at 10 robot leaves and 50
+   robots](#arp-flooding-at-10-robot-leaves-and-50-robots)). In
+   break-before-make every move sends at least one gateway ARP
+   (`fleet_agent.py`, `_move_bbm`: flush, then `ping` the gateway). At
+   5,000 leaves each one means:
+   - 4,999 underlay copies (leaves − 1);
+   - delivery to 49,999 robots (robots − 1);
+   - 5,000 gateway replies (leaves), 4,999 of them over the fabric.
+
+   At 2,500 moves/s that is about 25 million underlay frames/s and about
+   2,500 move ARPs/s into every robot. The flooded ARP is also what makes
+   the old leaf relearn the robot and use its leftover VXLAN entry (see
+   above). ARP per move hasn't been measured in make-before-break.
+4. **The kernel neighbor table, if robots crowd onto a leaf.**
+   - Tested in a throwaway namespace in frr-dev
+     (`docker exec -u root frr-dev unshare -n bash <script>`; scripts are
+     in `~/packet_captures/extrapolation_50k/`). This VM's
+     limit is 1024 (`net.ipv4.neigh.default.gc_thresh3`).
+   - The table is shared by every namespace. topotest's attempt to raise
+     the limit to 8192 (`tests/topotests/lib/topotest.py:1523`) doesn't
+     reach it from inside the container (`sysctl` reports "cannot stat").
+   - Results:
+     - **zebra's remote copies (`nud noarp extern_learn`):** 3,000 of
+       3,000 added. They don't count toward the limit.
+     - **Ordinary entries (`nud reachable` or `nud stale`):** stopped at
+       1,022, then "No buffer space available".
+     - **Table full, probe replacing zebra's copy in place** (the fix's
+       normal order): it works, and the entry becomes `PROBE`.
+     - **Table full, probe after the copy was deleted** (withdraw first,
+       the host32 order): "No buffer space available", so no probe.
+   - The fix installs its probe without `extern_learn`
+     (`dplane_neigh_probe`, `zebra/zebra_dplane.c`, commit 795c0834f8), so
+     the probe counts toward the limit.
+   - At the target's 10 robots per leaf this doesn't arise. It does arise
+     when local robots exceed the limit: the lab's 4 robot leaves would
+     hold about 12,500 each, and so would a charging area on one access
+     point. New robots on that leaf then can't be added as ordinary
+     entries. Adding them by hand fails; learning from a real ARP wasn't
+     tested.
+5. **The simulation itself can't reach 50,000.**
+   - The test's addressing caps it at 154 robots in one `/24`
+     (`test_evpn_capstone_fleet_mobility.py:274`).
+   - Free memory fell from 3,554 MB to 2,143 MB between 8 and 100 robots,
+     about 15 MB per robot, which projects to about 750 GB for 50,000.
+   - The controller sent about 9.5 instructions per robot per second at
+     0.32 ms of CPU each, which projects to about 150 CPUs.
+
+**Caveats:**
+- The projection is linear from three sizes in one VM, with one run per
+  size (two at 100).
+- The break-before-make rates come from one run per size, and the
+  stranding rate from a single event.
+- The 5,000-leaf effects are estimated from 4- and 5-leaf measurements, as
+  the target-scale plan says.
+- `softnet_squeeze` (the kernel's network receive work running out of its
+  time budget) grew faster than the traffic. It was 102, 1,296 and 4,279
+  over the move phase, against 76, 382 and 952 instructions/s. No drops.
+  It's an early sign of kernel-side pressure, not a measured limit.
 
 ## ARP flooding (`test_evpn_capstone_arp_flooding.py`)
 
@@ -1378,6 +1695,15 @@ in
 
 ```bash
 sudo -E ARP_SCALE_ROBOT_LEAVES=10 ARP_SCALE_ROBOTS_PER_LEAF=5 python3 -m pytest -s -v test_evpn_capstone_arp_flooding_scaled.py
+```
+
+Fleet test, break-before-make (8 robots; `FLEET_ROBOTS=40` for 40; the
+installed zebra decides stock or fix, so check `md5sum /usr/lib/frr/zebra`
+first). Results in
+`/tmp/topotests/bgp_evpn_capstone.test_evpn_capstone_fleet_mobility/fleet/`:
+
+```bash
+sudo -E FLEET_MOVE_MODE=bbm FLEET_BBM_GAP=0.05 FLEET_TRACE=on FLEET_STRAND=90 python3 -m pytest -s -v test_evpn_capstone_fleet_mobility.py
 ```
 
 Mobility stress test:

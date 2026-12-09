@@ -25,6 +25,32 @@ at the bottom of the file.
 
 ### Make-before-break (newest first)
 
+52\. **Sort the issues into "before the fix" and "came with the fix"**
+**[Done; one issue is caused by the fix's code, two existed before and are
+only exposed by it]**. Asked for: explain the issues before the zebra fix
+and the new issues that came with it.
+- **Before the fix (stock zebra):** the new leaf ignores the robot's ARP
+  because its entry is zebra's `extern_learn NOARP` copy, so the IP isn't
+  relearned and leaf5 loses the `/32`. Stock zebra has no action for
+  remote neighbors when a MAC becomes local ("The action for remote
+  neighbors is TBD", local `zebra/zebra_evpn_neigh.c:901` before the fix;
+  upstream master b9b4e8d9bd, line 923).
+- **Caused by the fix's code:** after a failed probe whose remote route was
+  withdrawn meanwhile, a `FAILED proto zebra` kernel entry is left behind.
+  Seen on leaf3 for 45.0.0.22 (`no_arp_reply`), still there in the next
+  scenario's start snapshot 7 s later
+  (`~/packet_captures/mbb/probe_failure_fix/control_leaf3_neigh.txt`).
+- **Existed before, exposed by the fix:**
+  - leaf5's two-leaf `/32` split: 11, 14 and 11 times in stock runs B, C
+    and C2; 64 of 64 moves in D, D2 and D3;
+  - on the saturated 100-robot run, 28 `/32` withdraws even though the new
+    leaf had learned the IP 123–1,184 ms earlier: its MAC+IP route reached
+    leaf5 after the old leaf's withdraw (cause not traced).
+- **Not exercised:** the "probe fails, put the remote copy back" path. In
+  every failure test the old leaf's withdraw arrived mid-probe.
+- **Open:** whether to clean up the leftover `FAILED` entry in zebra; why
+  the MAC+IP route was that late on the saturated machine.
+
 51\. **Scale the fleet test to 40 and 100 robots, same leaves and
 controller, with the zebra fix** **[Done; mobility works at 100 robots,
 0 instructions lost on the final harness; the test needed fixing first]**.
@@ -479,6 +505,45 @@ after the robot ARPs), to show the failure without the stress test.
 **Status: open.**
 
 ### Common (newest first)
+
+54\. **Extrapolate to the large warehouse (50,000 robots) with the fix**
+**[Done as a projection, not a run; CPU runs out first, at a few thousand
+robots in this VM]**. Asked for: what would happen at 50,000 robots with
+the fix, which issues it would hit, and why they'd be issues in the
+fabric. Target: the large warehouse in "Target scale" below (5,000
+leaves, 2,500 moves/s).
+- **Basis:**
+  - per-move daemon CPU from `final_008`/`040`/`100`/`100r`, flat from
+    8 to 100 robots: spine bgpd 4–6 ms, robot-leaf bgpd and zebra about
+    3.5 ms each;
+  - the break-before-make rates from `bbm_008_fix` and `bbm_040_fix`;
+  - the ARP-flooding formulas;
+  - a new kernel neighbor-table test (scripts in
+    `~/packet_captures/extrapolation_50k/`).
+- **Result:**
+  1. bgpd runs out of CPU at about 3,300–5,000 robots (one core at
+     170–250 moves/s). The target needs about 9–15 CPUs per daemon.
+  2. Break-before-make at 2,500 moves/s: about 2,000 lost instructions/s
+     and about 7 stranded robots/s (one event; 95% range 0.17–37/s).
+     Make-before-break doesn't have the stranding window
+     (`zebra/zebra_evpn_mac.c:2364-2370`).
+  3. Each move's gateway ARP becomes 4,999 underlay copies plus 4,999
+     replies.
+  4. The fix's probe fails ("No buffer space available") when a leaf's
+     neighbor table is full and the withdraw came first. This only
+     happens with more local robots than the limit (1024 in this VM).
+     zebra's `extern_learn` copies don't count toward the limit.
+  5. The simulation can't reach 50,000: the `/24` caps it at 154 robots,
+     and memory would be about 750 GB.
+
+  Details: findings, "Extrapolation to 50,000 robots".
+- **Open:**
+  - measure where the per-move CPU stops being flat (more robots or a
+    faster move interval, up to the `/24`'s 154 robots);
+  - how spine cost grows with peer count;
+  - whether topotest's `gc_thresh3` setting should be applied on the VM
+    host;
+  - ARP per move in make-before-break.
 
 50\. **Validate the zebra fix: repeat runs, probe failures, and a wider
 audit** **[Done; fix repeatable, one minor leftover found]**.
@@ -1012,6 +1077,41 @@ Steps 3–5 are the minimum convincing reproduction. Steps 6–9 tie it to the
 proposal's warehouse sizes.
 
 ### Break-before-make (newest first)
+
+53\. **Break-before-make in the fleet test, 8 then 40 robots** **[Done;
+stock zebra strands every robot, the fix leaves about one lost instruction
+per move and one stranded robot at 40; runs open]**. Asked for: the fleet
+test's measurements (instructions delivered and missed, packet trace) with
+break-before-make moves, 8 robots first, then 40.
+- **Built:** `FLEET_MOVE_MODE=bbm` and `FLEET_BBM_GAP` (default 0.05 s) in
+  `test_evpn_capstone_fleet_mobility.py`. In `fleet_agent.py`, a bbm move
+  (radio off at the old leaf, DISASSOC, gap, radio on at the new one,
+  POSITION) and an `ap` program on each robot leaf that deletes the robot's
+  neighbor entry and bridge MAC on DISASSOC, as the warehouse test's bbm
+  mode does. Per move it adds the gap, when the old leaf dropped the robot,
+  the race margin and leaf5's withdraw time from the break. mbb runs are
+  unchanged.
+- **Runs** (`~/packet_captures/bbm/fleet_scale/`, gap 60 ms median, trace
+  on, DAD off): `bbm_008_stock`, `bbm_008_fix`, `bbm_040_stock`,
+  `bbm_040_fix`.
+- **Result:** the robot beat the old leaf's ~120 ms withdraw on all 448
+  moves.
+  - Stock: 13 of 64 and 57 of 320 moves done; 87.5% and 88.0% of
+    instructions lost; no robot finished.
+  - Fix: 64 of 64 moves done at 8 robots, 54 of 7,568 lost. At 40 robots,
+    314 of 320 done and 1,882 lost, 1,633 of them to host32, stranded on
+    one move where the withdraw beat the probe.
+  - With the fix, leaf5 still lost the `/32` for ~75 ms on almost every
+    move, and the old leaf sent the first HOLD to a leftover VXLAN entry.
+  - Make-before-break with the fix lost none
+    ([findings](mobility_reproduction_findings.md#break-before-make-fleet-8-and-40-robots)).
+- **Open:**
+  - a gap sweep (e.g. 0.15, 0.3 s) to find where the robot stops winning
+    the race in the fleet;
+  - why the old leaf's VXLAN entry for the robot's MAC survives the move
+    onto that leaf;
+  - the fix's window when the withdraw reaches zebra before the local MAC;
+  - repeat runs.
 
 26\. **Delay control at 0.025 s** (`stress_delay_0.025s`) and **per-move race
 margin.** **[Done]** **Status: done.** 1 of 48 moves missed the IP (id 40: the withdraw
