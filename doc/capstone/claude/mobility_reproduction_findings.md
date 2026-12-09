@@ -1584,7 +1584,9 @@ How often it costs a probe depends on how far apart the leaves
 apply the update, which on this VM depends on scheduling. That's consistent
 with the higher share in the busier run (old leaf first in 48% of moves,
 median lead 2.3 ms in losing moves, against 39% and 1.1 ms). Each loss was
-short: one 10 ms probe in 466 of the 477 losing moves.
+short: one 10 ms probe in 466 of the 477 losing moves. (The rerun on 8 CPUs
+below had half the load and a slightly higher share, so mean load doesn't
+explain it; short bursts of load do line up with the longest leads.)
 
 **Classification: not test-side, but not an FRR bug either.** Kept in this
 doc as a limitation of an FRR + Linux EVPN fabric, not as an FRR defect (the
@@ -1608,6 +1610,53 @@ user's decision, after the capture run).
   shares one machine's CPUs, so how far apart the leaves apply an update
   partly reflects scheduling. On separate routers it would depend on BGP
   propagation and each router's load instead.
+
+### 100 robots, 60 moves each: rerun on 8 CPUs
+
+`scale_ladder.sh stock 3 3` again, with the same settings, after the VM went
+from 6 to 8 CPUs (`cpu.txt` header, `nproc`). All four tests passed. The rate
+held: the latest move started 0.73 s late, and 2 of 6,000 moves were more than
+0.6 s late (1% allowed). The baseline lost none of 210,427 probes. There were
+no VM pauses, so all 6,000 moves count. The VM averaged 1.76 busy cores during
+the moves (3.15 in the first run), with at least 2.72 GB available and no
+swap. Full write-up: [step3_rerun_100r_60moves.md](step3_rerun_100r_60moves.md).
+
+| Per move | First run (6 CPUs) | **Rerun (8 CPUs)** |
+|---|---|---|
+| Moves losing traffic | 477 of 5,810 (8.2%) | **523 of 6,000 (8.7%)** |
+| Probes lost per losing move | 1: 466, 2: 10, 3: 1 | **1: 465, 2: 36, 3: 12, 4: 6, 5: 4** |
+| Longest outage | 20.8 ms | **74.9 ms** (budget 100 ms) |
+| Never recovered, stranded, didn't move, duplicate, extra sequence bump, command lost | 0 | **0** |
+| Losing moves with the old leaf first | 467 of 477 (98%) | **517 of 523 (99%)** |
+| Loss share, old leaf first / leaf5 first | 16.7% / 0.3% | **17.7% / 0.2%** |
+| Old leaf's lead in losing moves: median / 90th percentile / max | 2.4 / 7.7 / 22.2 ms | **4.6 / 14.6 / 72.0 ms** |
+| Moves with a lead over 10 ms | 22 | **129** |
+| Routing table, busiest leaf, at 4,167 moves/s against 25,000/s | 27%; worst move 5 (83%) | **27%; worst move 5 (83%)** |
+| Route + neighbor + MAC, leaves without robots / leaf1, leaf2 | 4.16–4.17 / 3.00 | **4.15–4.16 / 3.00–3.01** |
+| New leaf learned the IP / leaf5 withdrew the `/32` (of 6,000) | 993 / 3,099 | **989 / 3,180** |
+
+- **The loss share reproduces:** 8.2% and 8.7% with the same settings on
+  different VM sizes (8.7% at 150 robots too).
+- **The mechanism is the same, and loss tracks the old leaf's lead.** The
+  outage starts at the old leaf's re-point (median 0.9 ms after it) and lasts
+  about as long as its lead (outage minus lead: median 5.8 ms). The chance of
+  losing a probe rises with the lead on the same curve in both runs: about 4%
+  under 0.5 ms, 7–9% at 0.5–1 ms, 14–16% at 1–2 ms, 27–30% at 2–5 ms, 56% at
+  5–10 ms, and 77–100% over 10 ms.
+- **Mean VM load doesn't predict the loss share.** This run had about half
+  the load and no pauses, yet a slightly higher share. This weakens the
+  reading above that the higher share in the busier run came from load. The
+  long leads, and the moves losing 3 or more probes, cluster in two short
+  bursts (16:07:53–16:08:08 and 16:09:12–16:09:21 UTC). In those bursts the
+  VM went to 4.7–6.5 busy cores, much of it not charged to any visible
+  process, and the 1-second sampler ran up to 2.5 s apart, but no pause of
+  100 ms or more was detected. So short bursts, not average load, lengthen the
+  worst outages here (inferred from two windows; what caused the bursts isn't
+  known).
+- **No build-up:** 6.7–10.4% per block of 10 moves, highest in the first.
+- **Open:** in both runs an old leaf of leaf2 loses more often than leaf1
+  (10.3% against 7.2% here) because leaf2 re-points before leaf5 more often
+  (54% against 43%). Not looked at.
 
 ### 150 robots, 20 moves each, stock FRR (ladder step `2_150r`)
 

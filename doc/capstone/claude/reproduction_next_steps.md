@@ -352,6 +352,36 @@ first in 98% of losing moves, and moves during the swapping lost a probe
 commanders) hold about 3 GB at 150 robots; FRR's daemons hold 190 MB. The
 ladder (steps 1–3) is complete. Recorded in the findings doc ("150 robots,
 20 moves each").
+**Status:** step 2 rerun (`stock 2 2`, now on an 8-CPU VM): not valid, no
+results. With no robot moving, all 150 robots lost 97% of their baseline
+probes (463,463 of 478,346), so `test_baseline_no_moves` and
+`test_move_summary` failed (`exit: 1`). The controller couldn't reach the
+robots before any move started. Not analysed further. It overwrote
+`scale_runs/2_150r/`; the valid run is still in git (`a3c7be96a1`).
+**Status: step `3_100r_60moves` rerun done** (`stock 3 3`, stock, same
+settings; all four tests passed). The VM now has 8 CPUs (`cpu.txt` header,
+`nproc`), up from 6. No VM pauses, so all 6,000 moves count. The rate held
+(latest move 0.73 s late, 2 of 6,000 over 0.6 s), and the baseline lost 0 of
+210,427 probes. The VM averaged 1.76 busy cores in the moves (3.15 in the
+first run). 523 of 6,000 moves lost traffic (8.7%, against 8.2%). 58 lost 2–5
+probes (11 before), and the longest outage was 74.9 ms (20.8 ms before;
+budget 100 ms). Nothing stranded, lost or flagged. Same mechanism: in 517 of
+523 losing moves (98.9%) the old leaf re-pointed the MAC first; the loss
+share was 17.7% when the old leaf went first and 0.19% when leaf5 did. The
+outage starts at the old leaf's re-point (median +0.9 ms) and lasts about as
+long as its lead. The chance of loss rises with the lead (4% under 0.5 ms,
+56% at 5–10 ms, 77% over 10 ms), on the same curve as the first run. What
+changed is the tail: 129 moves had a lead over 10 ms (22 before), clustered
+in two short bursts of 4.7–6.5 busy cores (16:07:53–16:08:08 and
+16:09:12–16:09:21 UTC) that the heartbeat didn't flag as pauses. So the mean
+VM load doesn't predict the loss share; short bursts lengthen the worst
+outages (inferred from two windows; the bursts' cause is unattributed in
+`cpu.txt`). Per-move table changes unchanged (busiest leaf routing table 27%
+at 4,167 moves/s, worst move 83%). No build-up: 6.7–10.4% per block of 10
+moves. Open: an old leaf of leaf2 loses more than leaf1 (10.3% against 7.2%) in
+both runs, not looked at. Write-up:
+[step3_rerun_100r_60moves.md](step3_rerun_100r_60moves.md); recorded in the
+findings doc ("100 robots, 60 moves each: rerun on 8 CPUs").
 
 59\. **Copy of the move-counts test where the controller starts each move**
 **[Built; checked offline, not yet run in the topology]**. In the move-counts
