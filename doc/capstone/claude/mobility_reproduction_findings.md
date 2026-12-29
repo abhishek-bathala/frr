@@ -1204,6 +1204,43 @@ traces and analogy: [fleet_mobility_results.md](fleet_mobility_results.md).
   - Every late instruction waited in the controller's socket (96–201 ms),
     measured with kernel receive timestamps. The network legs stayed under
     19 ms.
+  - **Where the late ones came from** (from `controller.json` and the
+    robot logs; script `~/packet_captures/mbb/fleet_scale/late.py`). There were two
+    causes, both in the controller program:
+    - **End of run (1, 3, 2, 2):** all the late ones at 8 and 40 robots,
+      and 2 at each 100-robot run.
+      - They were HOLDs sent in the controller's last loop. Their ACKs
+        reached its socket within 1 ms.
+      - After that loop the controller sends END three times with 50 ms
+        sleeps (`fleet_agent.py`, `Controller.run`), and reads the socket
+        only afterwards. So the ACKs waited 153–202 ms.
+      - This is a harness artifact.
+    - **Slow controller loops mid-run (19 in `final_100`, 4 in
+      `final_100r`):**
+      - The controller is one thread. It reads ACKs only between loops
+        (`fleet_agent.py:721-752`), and each loop sends every instruction
+        that is due.
+      - In the stalls involved, it sent 52–94 instructions per loop at
+        about 1–2 ms each, against 0.32 ms of CPU per instruction over the
+        whole run. A loop then took 60–117 ms. The ACKs for the loop's
+        first sends waited for the rest of that loop, and sometimes the
+        next one too.
+      - Each slow loop let more instructions fall due, so the following
+        loop was bigger. In the stall cluster at 16.3 s, consecutive
+        loops sent 11, 63 and 94.
+      - **Per-episode count:** `final_100` had loops of 117, 94 and 110 ms,
+        giving 7, 2 and 10 late. `final_100r`'s worst loops were 98 and
+        79 ms, giving 3 and 1. The deadline is 100 ms, so a few ms more or
+        less per loop decides the count.
+      - The robots mostly kept up. In the same windows at most 15 robot
+        reads were over 20 ms (max 57 ms).
+      - Settings, zebra (fix) and harness were identical. The difference
+        is run-to-run noise.
+      - **Not identified:** why the controller's sends slowed. The
+        episodes were about 31 s apart in both runs (16.4, 47.7, 79.0 s;
+        and 49.9, 81.1 s), but the 0.5 s and 2 s load samples are too
+        coarse to show the trigger. The kernel's periodic ARP cleanup ran
+        about every 15 s and didn't line up with them.
   - A per-hop packet trace (`FLEET_TRACE=on`) saw every instruction and
     each one entered exactly one leaf. The end-of-run audit found 0
     problems at every scale.
@@ -1480,13 +1517,53 @@ core). The move phase runs from the first MOVE sent to the last.
      point. New robots on that leaf then can't be added as ordinary
      entries. Adding them by hand fails; learning from a real ARP wasn't
      tested.
-5. **The simulation itself can't reach 50,000.**
+5. **Instruction traffic, and where it strains first.**
+   - **It grows linearly.** About 9.5 instructions per robot per second (a
+     HOLD every 100 ms): 76, 382 and 952 instructions/s at 8, 40 and 100
+     robots, each with an ACK back. At 50,000 robots that is about 475,000
+     instructions/s plus as many ACKs.
+   - **Message sizes:** a HOLD is about 101 bytes of JSON and an ACK about
+     82 (`fleet_agent.py` `encode`, compact JSON). With inner
+     Ethernet/IP/UDP (42 bytes) and VXLAN encapsulation (50 bytes) that is
+     about 0.7 Gbit/s each way. Everything goes through leaf5 and the
+     controller's one link. This is an estimate, not captured.
+   - **In these runs the network wasn't what strained.**
+     - 0 instructions were lost at every size.
+     - Network-leg p99 stayed at 0.4–0.7 ms. The maximum grew from 7.6 to
+       9.7 to 17–19 ms.
+     - Every late instruction waited in the controller program.
+   - **The kernel's packet work grew with the traffic.** Softirq time was
+     0.8%, 2.8% and 6.4% of the 8-CPU VM at 8, 40 and 100 robots
+     (`fleet_load.json`, from the aggregate `/proc/stat` line). That
+     includes all kernel packet processing during the run, not only
+     instructions. Scaled linearly to 50,000 robots, that is about 30 times
+     this VM.
+   - Whether switch hardware would carry this rate isn't measured here.
+6. **Tails grow while medians stay flat (measured, 8 → 40 → 100 → 100
+   robots):**
+   - IP learned, max: 33, 54, 110 and 192 ms (median 19–23 ms).
+   - `/32` via the new leaf, max: 321, 371, 496 and 539 ms (median
+     289–292 ms).
+   - Round trip during moves:
+     - p99: 2.5, 6.9, 17 and 15 ms;
+     - round trips over 50 ms: 1, 3, 151 and 105.
+
+     Most of that is program wait.
+   - Make-before-break only stays clean while leaf5's two-leaf window
+     closes inside the 0.5 s overlap. On the saturated 100-robot run it
+     didn't (above).
+7. **The simulation itself can't reach 50,000.**
    - The test's addressing caps it at 154 robots in one `/24`
      (`test_evpn_capstone_fleet_mobility.py:274`).
    - Free memory fell from 3,554 MB to 2,143 MB between 8 and 100 robots,
      about 15 MB per robot, which projects to about 750 GB for 50,000.
    - The controller sent about 9.5 instructions per robot per second at
      0.32 ms of CPU each, which projects to about 150 CPUs.
+
+Options to cut the controller's instructions and the per-leaf entries,
+each judged against these results, are in
+[scaling_options.md](scaling_options.md). None has been run. One new
+measurement there: HOLDs are 99.2% of all instructions in every fleet run.
 
 **Caveats:**
 - The projection is linear from three sizes in one VM, with one run per

@@ -25,6 +25,23 @@ at the bottom of the file.
 
 ### Make-before-break (newest first)
 
+55\. **Explain the late instructions in the fleet runs (1, 3, 21 and 6 at
+8, 40, 100 and 100 robots)** **[Done; all in the controller program,
+none in the fabric]**. Asked for: how the late ones happened, and why the
+100-robot repeat had 6 against 21.
+- **End of run (1, 3, 2, 2):** HOLDs from the controller's last loop. Their
+  ACKs waited while it sent END three times with 50 ms sleeps. This is a
+  harness artifact.
+- **Slow controller loops (19 and 4):** the single-threaded controller
+  reads ACKs only between loops. Loops of 94–117 ms (three in `final_100`)
+  against 79–98 ms (`final_100r`) decided the count against the 100 ms
+  deadline. Same settings, zebra and harness: run-to-run noise.
+- Details: findings, fleet section, "Where the late ones came from".
+- **Open:**
+  - read ACKs before the END sends, to remove the end-of-run artifact;
+  - find what slows the controller's sends about every 31 s (needs
+    finer-grained sampling than 0.5 s).
+
 52\. **Sort the issues into "before the fix" and "came with the fix"**
 **[Done; one issue is caused by the fix's code, two existed before and are
 only exposed by it]**. Asked for: explain the issues before the zebra fix
@@ -506,6 +523,38 @@ after the robot ARPs), to show the failure without the stress test.
 
 ### Common (newest first)
 
+56\. **Assess ways to cut controller instructions and per-leaf entries**
+**[Done as analysis, nothing run; 4 experiments proposed]**. Asked for: the
+factors affected, the impact on mobility and whether each idea is the best
+one, for these ideas:
+- several data planes;
+- leaves keeping only local neighbor entries;
+- more controllers or spines;
+- grouping robots so only the current and adjacent leaves know them;
+- anything else.
+
+Write-up: [scaling_options.md](scaling_options.md).
+- **Main findings:**
+  - HOLDs are 99.2% of instructions at 8, 40 and 100 robots. The 100 ms
+    rate is a test setting, not in the proposal.
+  - Only per-leaf route-target import (adjacent leaves only) cuts per-leaf
+    state by orders of magnitude, and FRR supports it
+    (`bgpd/bgp_evpn_vty.c:7347`, `:7782`).
+  - But a non-adjacent move would advertise the robot at sequence 0 and go
+    stale (`zebra/zebra_evpn_mac.c:2285-2287`, `bgpd/bgp_route.c:1177`).
+  - FRR has no RT Constraint (RFC 4684, Constrained Route Distribution:
+    routes sent only to peers that import their route target), so leaves
+    still receive everything unless the spines filter with route-maps.
+  - Dropping remote neighbor entries isn't recommended: it breaks the fix's
+    probe and the `/24` fallback, and doesn't reduce BGP or zebra work.
+  - More spines add capacity, not scale.
+  - More controllers are needed: the controller is the first bottleneck.
+- **Proposed experiments, each to be agreed first:**
+  - a HOLD-interval sweep (`FLEET_INSTRUCTION_INTERVAL`);
+  - neighborhood route targets on leaf1–4, with one non-adjacent move;
+  - a zebra short-memory probe for the break-before-make window;
+  - the anycast gateway on a macvlan as in FRR's docs.
+
 54\. **Extrapolate to the large warehouse (50,000 robots) with the fix**
 **[Done as a projection, not a run; CPU runs out first, at a few thousand
 robots in this VM]**. Asked for: what would happen at 50,000 robots with
@@ -544,6 +593,17 @@ leaves, 2,500 moves/s).
   - whether topotest's `gc_thresh3` setting should be applied on the VM
     host;
   - ARP per move in make-before-break.
+- **Update:** asked whether instruction volume would be the problem at
+  50,000 robots.
+  - Instructions grow linearly: 9.5 per robot per second, so about 475,000/s
+    plus ACKs, about 0.7 Gbit/s each way through leaf5 and the controller
+    (estimate).
+  - At 100 robots the network legs stayed at p99 under 1 ms with 0 lost.
+    The controller program strained first.
+  - Kernel softirq time grew with the traffic: 0.8%, 2.8% and 6.4% of the
+    VM.
+  - Convergence tails grew while medians stayed flat.
+  - Details in the findings' extrapolation section, items 5 and 6.
 
 50\. **Validate the zebra fix: repeat runs, probe failures, and a wider
 audit** **[Done; fix repeatable, one minor leftover found]**.

@@ -1,0 +1,81 @@
+Move 58: robot85 leaf2 -> leaf1
+Radio switched at 16:15:20.270322 (1796832920.270322); times below are relative to it.
+Instruction budget 100 ms, one instruction every 100 ms.
+
+== Update chain
+      +6.2 ms  robot85    radio on at the new link (robot finished switching)
+      +6.5 ms  leaf1      learned the robot MAC on its access port
+      +7.3 ms  robot85    sent ARP for its gateway (announces itself)
+     +99.5 ms  leaf3      points the robot MAC at leaf1
+     +99.6 ms  leaf4      points the robot MAC at leaf1
+    +100.0 ms  leaf2      points the robot MAC at leaf1
+    +100.3 ms  leaf5      points the robot MAC at leaf1
+    +107.8 ms  controller first probe delivered again
+    +258.7 ms  leaf5      withdrew the robot /32 (falls back to the subnet route)
+    +511.1 ms  robot85    radio off at the old link (end of the make-before-break overlap)
+
+== Result
+  outage 7.7 ms (7.7 ms of it after the robot was back on air), 0 of 110 instructions missed, 1 of 1100 probes failed
+  leaf5 routed the robot's /32 to leaf2 when the move started.
+
+== Instructions (every 10th probe)
+     +57.8 ms  #73130  delivered, rtt -0.0 ms
+    +158.0 ms  #73140  delivered, rtt -0.0 ms
+    +258.2 ms  #73150  delivered, rtt -0.0 ms
+    +358.2 ms  #73160  delivered, rtt -0.0 ms
+    +458.7 ms  #73170  delivered, rtt -0.0 ms
+    +558.1 ms  #73180  delivered, rtt -0.0 ms
+    +658.9 ms  #73190  delivered, rtt -0.0 ms
+    +757.7 ms  #73200  delivered, rtt -0.0 ms
+    +858.6 ms  #73210  delivered, rtt -0.0 ms
+    +958.3 ms  #73220  delivered, rtt -0.0 ms
+   +1061.6 ms  #73230  delivered, rtt -0.0 ms
+   +1158.5 ms  #73240  delivered, rtt -0.0 ms
+   +1257.8 ms  #73250  delivered, rtt -0.0 ms
+   +1358.8 ms  #73260  delivered, rtt -0.0 ms
+   +1458.1 ms  #73270  delivered, rtt -0.0 ms
+   +1559.4 ms  #73280  delivered, rtt -0.0 ms
+   +1659.2 ms  #73290  delivered, rtt -0.0 ms
+   +1759.1 ms  #73300  delivered, rtt -0.0 ms
+   +1858.2 ms  #73310  delivered, rtt -0.0 ms
+   +1958.4 ms  #73320  delivered, rtt -0.0 ms
+   +2058.3 ms  #73330  delivered, rtt -0.0 ms
+   +2159.3 ms  #73340  delivered, rtt -0.0 ms
+   +2259.5 ms  #73350  delivered, rtt -0.0 ms
+   +2358.9 ms  #73360  delivered, rtt -0.0 ms
+   +2458.7 ms  #73370  delivered, rtt -0.0 ms
+   +2559.5 ms  #73380  delivered, rtt -0.0 ms
+   +2658.8 ms  #73390  delivered, rtt -0.0 ms
+   +2758.5 ms  #73400  delivered, rtt -0.0 ms
+   +2858.2 ms  #73410  delivered, rtt -0.0 ms
+   +2958.4 ms  #73420  delivered, rtt -0.0 ms
+
+== Kernel events about the robot (ip/bridge monitor)
+      +6.5 ms  leaf1  MAC on robot port (local)    | 00:00:00:00:01:54 dev eth-robot85 master br1000 
+     +99.5 ms  leaf3  MAC via VTEP 10.0.0.1 (leaf1 | 00:00:00:00:01:54 dev vni1000 dst 10.0.0.1 self extern_learn 
+     +99.6 ms  leaf4  MAC via VTEP 10.0.0.1 (leaf1 | 00:00:00:00:01:54 dev vni1000 dst 10.0.0.1 self extern_learn 
+    +100.0 ms  leaf2  MAC on VXLAN port (installed | 00:00:00:00:01:54 dev vni1000 extern_learn master br1000 
+    +100.3 ms  leaf5  MAC via VTEP 10.0.0.1 (leaf1 | 00:00:00:00:01:54 dev vni1000 dst 10.0.0.1 self extern_learn 
+    +200.8 ms  leaf4  IP neighbor unresolved (leaf | 45.0.0.184 dev br1000  FAILED proto zebra 
+    +200.8 ms  leaf4  IP neighbor unresolved (leaf | Deleted 45.0.0.184 dev br1000  FAILED proto zebra 
+    +202.5 ms  leaf5  IP neighbor unresolved (leaf | 45.0.0.184 dev br1000  FAILED proto zebra 
+    +202.5 ms  leaf5  IP neighbor unresolved (leaf | Deleted 45.0.0.184 dev br1000  FAILED proto zebra 
+    +202.8 ms  leaf1  IP neighbor unresolved (leaf | 45.0.0.184 dev br1000  FAILED proto zebra 
+    +202.8 ms  leaf1  IP neighbor unresolved (leaf | Deleted 45.0.0.184 dev br1000  FAILED proto zebra 
+    +202.6 ms  leaf3  IP neighbor unresolved (leaf | 45.0.0.184 dev br1000  FAILED proto zebra 
+    +202.6 ms  leaf3  IP neighbor unresolved (leaf | Deleted 45.0.0.184 dev br1000  FAILED proto zebra 
+    +254.8 ms  leaf3  host route deleted           | Deleted 45.0.0.184 nhid 41 via 10.0.0.2 dev br500 table 500 proto bgp metric 20 onlink 
+    +254.9 ms  leaf4  host route deleted           | Deleted 45.0.0.184 nhid 41 via 10.0.0.2 dev br500 table 500 proto bgp metric 20 onlink 
+    +256.8 ms  leaf1  host route deleted           | Deleted 45.0.0.184 nhid 242 via 10.0.0.2 dev br500 table 500 proto bgp metric 20 onlink 
+    +258.7 ms  leaf5  /32 route withdrawn (falls b | Deleted 45.0.0.184 nhid 36 via 10.0.0.2 dev br500 table 500 proto bgp metric 20 onlink 
+
+== EVPN state at the end of the move window
+(poll started 16:15:28.382844)
+leaf1: {'type': 'local', 'remoteVtep': None, 'localSequence': 58, 'remoteSequence': 57, 'isDuplicate': False}
+leaf2: {'type': 'remote', 'remoteVtep': '10.0.0.1', 'localSequence': 57, 'remoteSequence': 58, 'isDuplicate': False}
+leaf3: {'type': 'remote', 'remoteVtep': '10.0.0.1', 'localSequence': 57, 'remoteSequence': 58, 'isDuplicate': False}
+leaf4: {'type': 'remote', 'remoteVtep': '10.0.0.1', 'localSequence': 57, 'remoteSequence': 58, 'isDuplicate': False}
+leaf5: {'type': 'remote', 'remoteVtep': '10.0.0.1', 'localSequence': 57, 'remoteSequence': 58, 'isDuplicate': False}
+leaf5: no 45.0.0.184/32 in VRF500 (traffic uses the 45.0.0.0/24 subnet route)
+leaf1: 1 RT-2 paths for the robot MAC in BGP
+leaf2: 2 RT-2 paths for the robot MAC in BGP
